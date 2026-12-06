@@ -99,11 +99,11 @@ func TestDecide(t *testing.T) {
 			o := withVLAN(healthy())
 			o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.9_24"
 			return o
-		}, Action{Kind: Claim}},
+		}, Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 
 		// Rule 3: late-Ready node gets its label (problem 2)
 		{"vlan in config, running, ready, never claimed: cycle to make it live", func() Observed { return withVLAN(healthy()) },
-			Action{Kind: Claim}},
+			Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 		{"vlan, running, ready, boot id changed", func() Observed {
 			o := withVLAN(bootIssued(claimed()))
 			o.Node.BootID = "boot-2"
@@ -222,7 +222,7 @@ func TestDecide(t *testing.T) {
 			o := healthy()
 			o.Cluster.Unhealthy = []string{"n1"}
 			return o
-		}, Action{Kind: Claim}},
+		}, Action{Kind: Claim, Reason: "will use 172.16.1.1/24"}},
 		{"in progress beats unhealthy", func() Observed {
 			o := healthy()
 			o.Cluster.InProgress = []string{"n2"}
@@ -235,7 +235,7 @@ func TestDecide(t *testing.T) {
 			o := healthy()
 			o.Node.HostsController = true
 			return o
-		}, Action{Kind: Claim}},
+		}, Action{Kind: Claim, Reason: "will use 172.16.1.1/24"}},
 		{"hosts controller, claimed, drained: hand off", func() Observed {
 			o := claimed()
 			o.Node.HostsController = true
@@ -261,16 +261,16 @@ func TestDecide(t *testing.T) {
 		}, Action{Kind: Wait, Reason: "controller node has no Ready alternate", Blocked: BlockedNoAlternateNode}},
 
 		// Rule 13
-		{"claim", func() Observed { return healthy() }, Action{Kind: Claim}},
+		{"claim", func() Observed { return healthy() }, Action{Kind: Claim, Reason: "will use 172.16.1.1/24"}},
 		{"unclaimed node not ready: wait", func() Observed { o := healthy(); o.Node.Ready = false; return o },
 			Action{Kind: Wait, Reason: "node not ready"}},
 		{"unclaimed node without boot id can still be claimed", func() Observed { o := healthy(); o.Node.BootID = ""; return o },
-			Action{Kind: Claim}},
+			Action{Kind: Claim, Reason: "will use 172.16.1.1/24"}},
 		{"completed label but vlan gone: claim again", func() Observed {
 			o := healthy()
 			o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.5_24"
 			return o
-		}, Action{Kind: Claim}},
+		}, Action{Kind: Claim, Reason: "will use 172.16.1.1/24"}},
 	}
 
 	for _, tt := range tests {
@@ -390,7 +390,7 @@ func TestDecideStuckStates(t *testing.T) {
 			o := withVLAN(healthy())
 			o.Node.RecordedBootID = "boot-1"
 			return o
-		}, policy, Action{Kind: Claim}},
+		}, policy, Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 		{"unrelated reboot between claim and shutdown cannot finalize early", func() Observed {
 			o := withVLAN(bootIssued(claimed()))
 			o.Node.BootID = "boot-1"
@@ -505,12 +505,12 @@ func TestDecideConsoleEdits(t *testing.T) {
 		want Action
 	}{
 		{"running, never claimed: cycle", func() Observed { return withVLAN(healthy()) },
-			policy, Action{Kind: Claim}},
+			policy, Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 		{"running, never claimed, usable ip: no allocation needed even if cidr is full", func() Observed {
 			o := withVLAN(healthy())
 			o.Cluster.UsedIPs = full
 			return o
-		}, exhausted, Action{Kind: Claim}},
+		}, exhausted, Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 		{"running, never claimed, unusable ip, cidr full: blocked", func() Observed {
 			o := withVLAN(healthy())
 			o.Linode.VLANIPUsable = false
@@ -526,7 +526,7 @@ func TestDecideConsoleEdits(t *testing.T) {
 			o := withVLAN(healthy())
 			o.Node.BootID = "boot-2"
 			return o
-		}, policy, Action{Kind: Claim}},
+		}, policy, Action{Kind: Claim, Reason: "will use 172.16.1.5/24"}},
 		{"left offline, never claimed: do not boot", func() Observed {
 			o := withVLAN(healthy())
 			o.Linode.Status = LinodeOffline

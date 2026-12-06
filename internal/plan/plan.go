@@ -141,30 +141,31 @@ func decideClaim(o Observed, p Policy) Action {
 	if !n.Ready {
 		return wait("node not ready")
 	}
-	if blocked, ok := preflight(o, p); !ok {
+	addr, blocked, ok := preflight(o, p)
+	if !ok {
 		return blocked
 	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
 	}
-	return Action{Kind: Claim}
+	return Action{Kind: Claim, Reason: "will use " + addr}
 }
 
 // preflight proves the node can finish before it is claimed, drained or shut
-// down. Shutdown is the point of no return, so it also runs for a node that is
-// already in progress: the CIDR may have filled, or the profile may be unclear.
-// A usable VLAN address already in the config needs no allocation.
-func preflight(o Observed, p Policy) (blocked Action, ok bool) {
+// down, and returns the address it would get. Shutdown is the point of no
+// return, so it also runs for a node that is already in progress: the CIDR may
+// have filled, or the profile may be unclear. A usable VLAN address already in
+// the config needs no allocation.
+func preflight(o Observed, p Policy) (addr string, blocked Action, ok bool) {
 	if !o.Linode.CanApply {
 		a := wait("cannot apply VLAN")
 		a.Blocked = BlockedCannotApply
-		return a, false
+		return "", a, false
 	}
 	if o.Linode.HasVLAN() && o.Linode.VLANIPUsable {
-		return Action{}, true
+		return o.Linode.VLANIPAM.String(), Action{}, true
 	}
-	_, blocked, ok = allocate(o, p)
-	return blocked, ok
+	return allocate(o, p)
 }
 
 func updateConfig(o Observed, p Policy) Action {
@@ -197,7 +198,7 @@ func allocate(o Observed, p Policy) (addr string, blocked Action, ok bool) {
 // decideShutdown handles a claimed node whose Linode is running and has no VLAN.
 func decideShutdown(o Observed, p Policy) Action {
 	n, c := o.Node, o.Cluster
-	if blocked, ok := preflight(o, p); !ok {
+	if _, blocked, ok := preflight(o, p); !ok {
 		return blocked
 	}
 	if n.HostsController && !c.AlternateReadyNode {
