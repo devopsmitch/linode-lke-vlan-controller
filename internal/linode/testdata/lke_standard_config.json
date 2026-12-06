@@ -1,0 +1,34 @@
+{
+  "comments": "",
+  "created": "2025-01-01T00:00:00",
+  "devices": {
+    "sda": {
+      "disk_id": 100,
+      "volume_id": null
+    },
+    "sdb": null,
+    "sdc": null,
+    "sdd": null,
+    "sde": null,
+    "sdf": null,
+    "sdg": null,
+    "sdh": null
+  },
+  "helpers": {
+    "devtmpfs_automount": true,
+    "distro": true,
+    "modules_dep": true,
+    "network": true,
+    "updatedb_disabled": true
+  },
+  "id": 1,
+  "initrd": null,
+  "interfaces": [],
+  "kernel": "linode/grub2",
+  "label": "Boot Config",
+  "memory_limit": 0,
+  "root_device": "/dev/sda",
+  "run_level": "default",
+  "updated": "2025-01-01T00:00:00",
+  "virt_mode": "paravirt"
+}

@@ -82,10 +82,6 @@ func BuildVLANConfig(cfg linodego.InstanceConfig, vlan string, addr netip.Prefix
 	if !addr.IsValid() || !addr.Addr().Is4() {
 		return linodego.InstanceConfigUpdateOptions{}, fmt.Errorf("invalid VLAN address %v", addr)
 	}
-	if len(cfg.Interfaces) == 0 {
-		return linodego.InstanceConfigUpdateOptions{}, errors.New("config has no interfaces")
-	}
-
 	opts := cfg.GetUpdateOptions()
 	var ifaces []linodego.InstanceConfigInterfaceCreateOptions
 	var routed bool
@@ -107,6 +103,8 @@ func BuildVLANConfig(cfg linodego.InstanceConfig, vlan string, addr netip.Prefix
 		}
 		ifaces = append(ifaces, o)
 	}
+	// Standard LKE nodes report an empty list, which the API treats as an
+	// implicit public eth0. Make it explicit so the VLAN lands on eth1.
 	if !routed {
 		ifaces = append([]linodego.InstanceConfigInterfaceCreateOptions{{Purpose: linodego.InterfacePurposePublic}}, ifaces...)
 	}

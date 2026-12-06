@@ -3,6 +3,7 @@ package linode
 import (
 	"encoding/json"
 	"net/netip"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -94,6 +95,8 @@ func TestBuildVLANConfigInterfaces(t *testing.T) {
 			[]string{"vpc:", "vlan:private"}},
 		{"public and vpc: order kept", []linodego.InstanceConfigInterface{vpc(false), public()},
 			[]string{"vpc:", "public:", "vlan:private"}},
+		{"empty list (standard LKE): public made explicit", nil,
+			[]string{"public:", "vlan:private"}},
 		{"neither: public injected first", []linodego.InstanceConfigInterface{vlanIface("other", "10.9.0.2/24")},
 			[]string{"public:", "vlan:other", "vlan:private"}},
 		{"existing vlan replaced, not duplicated", []linodego.InstanceConfigInterface{public(), vlanIface(vlan, "172.16.1.99/24")},
@@ -111,6 +114,43 @@ func TestBuildVLANConfigInterfaces(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// A config as returned by a standard LKE node (account details removed).
+func TestBuildVLANConfigRealLKENode(t *testing.T) {
+	b, err := os.ReadFile("testdata/lke_standard_config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg linodego.InstanceConfig
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	opts := build(t, cfg)
+	out, err := json.Marshal(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"interfaces":   `[{"purpose":"public"},{"ipam_address":"172.16.1.5/24","label":"private","purpose":"vlan"}]`,
+		"devices":      `{"sda":{"disk_id":100}}`,
+		"helpers":      `{"updatedb_disabled":true,"distro":true,"modules_dep":true,"network":true,"devtmpfs_automount":true}`,
+		"kernel":       `"linode/grub2"`,
+		"root_device":  `"/dev/sda"`,
+		"run_level":    `"default"`,
+		"virt_mode":    `"paravirt"`,
+		"memory_limit": `0`,
+		"comments":     `""`,
+	}
+	for k, w := range want {
+		if g := string(got[k]); g != w {
+			t.Errorf("%s = %s, want %s", k, g, w)
+		}
 	}
 }
 
@@ -199,8 +239,6 @@ func TestBuildVLANConfigErrors(t *testing.T) {
 		addr netip.Prefix
 		want string
 	}{
-		{"no interfaces", config(), addr, "no interfaces"},
-		{"nil interfaces", linodego.InstanceConfig{}, addr, "no interfaces"},
 		{"zero address", config(public()), netip.Prefix{}, "invalid VLAN address"},
 		{"ipv6 address", config(public()), netip.MustParsePrefix("fd00::1/64"), "invalid VLAN address"},
 		{"too many interfaces", config(public(), vpc(false), vlanIface("other", "10.9.0.2/24")), addr, "limit is 3"},
