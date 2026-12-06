@@ -269,3 +269,38 @@ func TestFailedRenewalNotRecorded(t *testing.T) {
 		t.Error("a failed renewal was recorded")
 	}
 }
+
+// A stale Check ends the term at once: work's context is cancelled without
+// waiting for the renew loop to give up. Seen live after a paused process
+// resumed: Check refused but work stayed live for up to the renew deadline.
+func TestStaleCheckEndsTerm(t *testing.T) {
+	cs := fake.NewClientset()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wctx atomic.Pointer[context.Context]
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, cs, cfg("a"), func(c context.Context) {
+			wctx.CompareAndSwap(nil, &c)
+			<-c.Done()
+		})
+	}()
+	within(t, 3*time.Second, "work", func() bool { return wctx.Load() != nil })
+	c := *wctx.Load()
+	g := c.Value(guardKey{}).(*guard)
+
+	// Simulate waking from a pause: the last renewal is older than allowed,
+	// while the renew loop has not noticed yet.
+	old := time.Now().Add(-time.Hour)
+	g.renewed.Store(&old)
+	if err := Check(c); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("Check = %v, want ErrNotLeader", err)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("work context still live after a stale Check")
+	}
+	cancel()
+	waitDone(t, done)
+}

@@ -87,6 +87,11 @@ func Check(ctx context.Context) error {
 		return ErrNotLeader
 	}
 	if age := time.Since(*last); age >= g.maxAge {
+		// The lease may already be someone else's. End the term now rather
+		// than wait for the renew loop, which can take up to the renew deadline.
+		if g.stop != nil {
+			g.stop()
+		}
 		return fmt.Errorf("%w: last renewal %v ago", ErrNotLeader, age.Round(time.Millisecond))
 	}
 	return nil
@@ -98,6 +103,7 @@ type guardKey struct{}
 type guard struct {
 	renewed atomic.Pointer[time.Time]
 	maxAge  time.Duration
+	stop    context.CancelFunc // ends the term
 }
 
 // renewLock records each successful write of our own lease. The time is taken
@@ -168,7 +174,7 @@ func term(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(co
 	// that can be scheduled after Run has returned, so the mutex, not a
 	// channel, is what proves work has stopped.
 	var mu sync.Mutex
-	g := &guard{maxAge: cfg.renewDeadline()}
+	g := &guard{maxAge: cfg.renewDeadline(), stop: stop}
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
 		Lock: renewLock{g: g, Interface: &resourcelock.LeaseLock{
 			LeaseMeta:  metav1.ObjectMeta{Namespace: cfg.Namespace, Name: cfg.Name},
