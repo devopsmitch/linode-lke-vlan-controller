@@ -1,7 +1,10 @@
 package config
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -193,7 +196,14 @@ func TestSecretRedacted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out := fmt.Sprintf("%v %+v %s", c.LinodeToken, c, c.LinodeToken); strings.Contains(out, "super-secret") {
+	j, _ := json.Marshal(c)
+	var logs bytes.Buffer
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("cfg", "token", c.LinodeToken, "all", c)
+	out := fmt.Sprintf("%v %+v %#v %s %s %s", c.LinodeToken, c, c, c.LinodeToken, j, logs.String())
+	if strings.Contains(out, "super-secret") {
 		t.Errorf("token leaked: %s", out)
+	}
+	if c.LinodeToken.Reveal() != "super-secret" {
+		t.Error("Reveal lost the value")
 	}
 }

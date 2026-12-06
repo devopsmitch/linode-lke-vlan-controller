@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"strconv"
@@ -13,10 +14,14 @@ import (
 	"github.com/devopsmitch/linode-lke-vlan-controller/internal/ipam"
 )
 
-// Secret redacts itself when printed.
+// Secret redacts itself in fmt, JSON and slog output. Use Reveal to read it.
 type Secret string
 
-func (Secret) String() string { return "[redacted]" }
+func (Secret) String() string               { return "[redacted]" }
+func (Secret) GoString() string             { return `"[redacted]"` }
+func (Secret) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
+func (Secret) LogValue() slog.Value         { return slog.StringValue("[redacted]") }
+func (s Secret) Reveal() string             { return string(s) }
 
 type Config struct {
 	LinodeToken Secret
