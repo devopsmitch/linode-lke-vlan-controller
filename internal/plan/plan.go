@@ -13,16 +13,22 @@ import (
 type Kind string
 
 const (
-	Skip      Kind = "skip"
-	Done      Kind = "done"
-	Wait      Kind = "wait"
-	Claim     Kind = "claim" // status label, cordon, record config profile ID, clear bootID and drain-start annotations; safe to repeat
+	Skip Kind = "skip"
+	Done Kind = "done"
+	Wait Kind = "wait"
+	// Claim sets the status label, cordons, records the config profile ID and
+	// clears the bootID and drain-start annotations. It is safe to repeat, and
+	// clears the annotations before it sets the label so a crash cannot leave a
+	// stale one on a claimed node.
+	Claim     Kind = "claim"
 	Drain     Kind = "drain" // evict remaining pods
 	Shutdown  Kind = "shutdown"
 	ApplyVLAN Kind = "apply-vlan"
-	Boot      Kind = "boot"     // always by the recorded config profile ID
-	Finalize  Kind = "finalize" // vlan-ip and completed labels, uncordon our cordon, clear annotations
-	HandOff   Kind = "hand-off" // release lease and delete own pod
+	Boot      Kind = "boot" // always by the recorded config profile ID
+	// Finalize sets vlan-ip and completed, uncordons our own cordon, and clears
+	// the annotations last.
+	Finalize Kind = "finalize"
+	HandOff  Kind = "hand-off" // release lease and delete own pod
 )
 
 // Blocked reasons double as metric label values.
@@ -49,10 +55,6 @@ type Action struct {
 	// Linode API, and do not boot if that fails. An annotation on a running
 	// Linode therefore proves a boot was issued.
 	RecordBootID bool
-
-	// act applies Claim and Finalize as one Node patch each. If it cannot, Claim
-	// clears the annotations before it sets the status label, and Finalize
-	// clears them last.
 
 	Warning string // non-empty: emit a warning event
 }
@@ -127,7 +129,7 @@ func decideDetached(o Observed, p Policy) Action {
 
 // decideClaim handles a running node that is not in progress and needs a cycle.
 func decideClaim(o Observed, p Policy) Action {
-	n, l, c := o.Node, o.Linode, o.Cluster
+	n, c := o.Node, o.Cluster
 	if other := others(c.InProgress, n.Name); len(other) > 0 {
 		return wait("node in progress: %s", strings.Join(other, ", "))
 	}
@@ -139,17 +141,30 @@ func decideClaim(o Observed, p Policy) Action {
 	if !n.Ready {
 		return wait("node not ready")
 	}
-	// Shutdown is the point of no return, so prove the node can finish first.
-	// A usable VLAN address already in the config needs no allocation.
-	if !l.HasVLAN() || !l.VLANIPUsable {
-		if _, blocked, ok := allocate(o, p); !ok {
-			return blocked
-		}
+	if blocked, ok := preflight(o, p); !ok {
+		return blocked
 	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
 	}
 	return Action{Kind: Claim}
+}
+
+// preflight proves the node can finish before it is claimed, drained or shut
+// down. Shutdown is the point of no return, so it also runs for a node that is
+// already in progress: the CIDR may have filled, or the profile may be unclear.
+// A usable VLAN address already in the config needs no allocation.
+func preflight(o Observed, p Policy) (blocked Action, ok bool) {
+	if !o.Linode.CanApply {
+		a := wait("cannot apply VLAN")
+		a.Blocked = BlockedCannotApply
+		return a, false
+	}
+	if o.Linode.HasVLAN() && o.Linode.VLANIPUsable {
+		return Action{}, true
+	}
+	_, blocked, ok = allocate(o, p)
+	return blocked, ok
 }
 
 func updateConfig(o Observed, p Policy) Action {
@@ -182,6 +197,9 @@ func allocate(o Observed, p Policy) (addr string, blocked Action, ok bool) {
 // decideShutdown handles a claimed node whose Linode is running and has no VLAN.
 func decideShutdown(o Observed, p Policy) Action {
 	n, c := o.Node, o.Cluster
+	if blocked, ok := preflight(o, p); !ok {
+		return blocked
+	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
 	}

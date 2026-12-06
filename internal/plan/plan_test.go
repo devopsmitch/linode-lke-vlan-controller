@@ -562,6 +562,68 @@ func TestDecideConsoleEdits(t *testing.T) {
 	}
 }
 
+// Shutdown is the point of no return, so a node that is already in progress
+// (claimed earlier, or by the Python controller) is checked again before it is
+// drained or shut down.
+func TestDecideChecksBeforeShutdown(t *testing.T) {
+	full := policy
+	full.CIDR = netip.MustParsePrefix("10.0.0.0/30")
+	used := ips("10.0.0.1", "10.0.0.2")
+
+	cannotApply := Action{Kind: Wait, Reason: "cannot apply VLAN", Blocked: BlockedCannotApply}
+	exhausted := Action{Kind: Wait, Reason: "no free address in CIDR", Blocked: BlockedCIDRExhausted}
+	tests := []struct {
+		name string
+		obs  func() Observed
+		pol  Policy
+		want Action
+	}{
+		{"in progress, cannot apply: no shutdown", func() Observed {
+			o := claimed()
+			o.Linode.CanApply = false
+			return o
+		}, policy, cannotApply},
+		{"in progress, cannot apply: no drain either", func() Observed {
+			o := claimed()
+			o.Linode.CanApply = false
+			o.Node.EvictablePods = 3
+			return o
+		}, policy, cannotApply},
+		{"in progress and NotReady, cannot apply: no shutdown", func() Observed {
+			o := claimed()
+			o.Linode.CanApply, o.Node.Ready = false, false
+			return o
+		}, policy, cannotApply},
+		{"in progress, cidr exhausted since claim: no shutdown", func() Observed {
+			o := claimed()
+			o.Cluster.UsedIPs = used
+			return o
+		}, full, exhausted},
+		{"in progress, vlan already usable, cidr full: shutdown needs no new address", func() Observed {
+			o := withVLAN(claimed())
+			o.Cluster.UsedIPs = used
+			return o
+		}, full, Action{Kind: Shutdown}},
+		{"in progress, vlan already usable, cannot apply: no shutdown", func() Observed {
+			o := withVLAN(claimed())
+			o.Linode.CanApply = false
+			return o
+		}, policy, cannotApply},
+		{"unclaimed, vlan already usable, cannot apply: no claim", func() Observed {
+			o := withVLAN(healthy())
+			o.Linode.CanApply = false
+			return o
+		}, policy, cannotApply},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Decide(tt.obs(), tt.pol); got != tt.want {
+				t.Errorf("got %+v\nwant %+v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestDecideUnsupportedGeneration(t *testing.T) {
 	want := func(gen Generation) Action {
 		return Action{Kind: Wait, Reason: fmt.Sprintf("unsupported interface generation %q", gen), Blocked: BlockedUnsupportedGen}
