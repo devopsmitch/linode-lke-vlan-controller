@@ -40,6 +40,9 @@ type Node struct {
 	RecordedBootID string // annotation written just before Shutdown, empty if none
 	DrainStarted   time.Time
 
+	Unschedulable bool
+	CordonOwned   bool // the cordon was set by this controller (annotation)
+
 	// EvictablePods excludes DaemonSet, mirror and finished pods. On the node
 	// hosting this controller it also excludes the controller's own pod.
 	EvictablePods   int
@@ -66,6 +69,10 @@ type Cluster struct {
 	InProgress []string // nodes with an in-progress status, may include this node
 	Unhealthy  []string // target nodes not in progress that are NotReady or cordoned, may include this node
 	UsedIPs    map[netip.Addr]struct{}
+
+	// TakenDown lists in-progress nodes whose shutdown has begun: a bootID is
+	// recorded or the Linode is not running. May include this node.
+	TakenDown []string
 
 	// AlternateReadyNode is true when a schedulable Ready node other than this one exists.
 	AlternateReadyNode bool

@@ -16,8 +16,8 @@ const (
 	Skip         Kind = "skip"
 	Done         Kind = "done"
 	Wait         Kind = "wait"
-	Claim        Kind = "claim" // label, cordon, record bootID and drain start
-	Drain        Kind = "drain" // evict pods; record drain start if absent
+	Claim        Kind = "claim" // label and cordon; safe to repeat
+	Drain        Kind = "drain" // evict remaining pods
 	Shutdown     Kind = "shutdown"
 	UpdateConfig Kind = "update-config"
 	Boot         Kind = "boot"
@@ -42,8 +42,8 @@ type Action struct {
 	// StartDrain on Drain: record the drain start time. The timeout counts from here.
 	StartDrain bool
 
-	// RecordBootID on Shutdown: patch the node's current bootID into the
-	// annotation before calling the Linode API, and do not shut down if that fails.
+	// RecordBootID on Shutdown and UpdateConfig: patch the node's current bootID
+	// into the annotation first. On Shutdown, do not call the Linode API if that fails.
 	RecordBootID bool
 
 	Warning string // non-empty: emit a warning event
@@ -68,7 +68,8 @@ func Decide(o Observed, p Policy) Action {
 func decideAttached(o Observed) Action {
 	n, l := o.Node, o.Linode
 	switch {
-	case n.Ready && n.Status == StatusCompleted && n.VLANIP == VLANIPLabel(l.VLANIPAM):
+	case n.Ready && n.Status == StatusCompleted && n.VLANIP == VLANIPLabel(l.VLANIPAM) &&
+		!(n.Unschedulable && n.CordonOwned): // a crash in Finalize can leave our cordon behind
 		return Action{Kind: Done}
 	case l.Status == LinodeOffline && n.InProgress():
 		return Action{Kind: Boot}
@@ -122,7 +123,10 @@ func updateConfig(o Observed, p Policy) Action {
 	if !ok {
 		return blocked
 	}
-	return Action{Kind: UpdateConfig, IPAM: addr}
+	n := o.Node
+	// The kubelet is down, so this is the boot being ended. Covers a Linode
+	// that was shut down by something other than Shutdown.
+	return Action{Kind: UpdateConfig, IPAM: addr, RecordBootID: n.BootID != "" && n.BootID != n.RecordedBootID}
 }
 
 // allocate picks the VLAN address for the node. When it can't, blocked
@@ -154,6 +158,19 @@ func decideShutdown(o Observed, p Policy) Action {
 	var warning string
 	// A NotReady node has nothing left to drain and removing it costs no capacity.
 	if n.Ready {
+		if !n.Unschedulable {
+			// Evicted pods would land straight back on a schedulable node.
+			return Action{Kind: Claim, Reason: "node not cordoned"}
+		}
+		if down := others(c.TakenDown, n.Name); len(down) > 0 {
+			a := wait("node taken down: %s", strings.Join(down, ", "))
+			a.Blocked = BlockedClusterUnhealthy
+			return a
+		}
+		// Several nodes in progress: the lowest name goes first.
+		if first := others(c.InProgress, n.Name); len(first) > 0 && first[0] < n.Name {
+			return wait("node in progress: %s", first[0])
+		}
 		if bad := others(c.Unhealthy, n.Name); len(bad) > 0 {
 			a := wait("unhealthy nodes: %s", strings.Join(bad, ", "))
 			a.Blocked = BlockedClusterUnhealthy

@@ -38,6 +38,7 @@ func healthy() Observed {
 func claimed() Observed {
 	o := healthy()
 	o.Node.Status = StatusPendingBoot
+	o.Node.Unschedulable, o.Node.CordonOwned = true, true
 	o.Cluster.InProgress = []string{"n1"}
 	return o
 }
@@ -153,7 +154,7 @@ func TestDecide(t *testing.T) {
 			o.Node.Ready = false
 			o.Cluster.UsedIPs = ips("172.16.1.1", "172.16.1.2")
 			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.3/24"}},
+		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.3/24", RecordBootID: true}},
 		{"no vlan, offline, not claimed", func() Observed {
 			o := healthy()
 			o.Linode.Status = LinodeOffline
@@ -387,6 +388,89 @@ func TestDecideStuckStates(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := Decide(tt.obs(), tt.pol); got != tt.want {
+				t.Errorf("got %+v\nwant %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// Findings from the pool simulation and code review.
+func TestDecideReviewFindings(t *testing.T) {
+	cordonLeft := func() Observed {
+		o := withVLAN(healthy())
+		o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.5_24"
+		o.Node.Unschedulable, o.Node.CordonOwned = true, true
+		return o
+	}
+	tests := []struct {
+		name string
+		obs  func() Observed
+		want Action
+	}{
+		{"completed node with our cordon left behind is finalized", cordonLeft, Action{Kind: Finalize}},
+		{"completed node cordoned by an operator is done", func() Observed {
+			o := cordonLeft()
+			o.Node.CordonOwned = false
+			return o
+		}, Action{Kind: Done}},
+
+		{"claimed node not cordoned is cordoned before draining", func() Observed {
+			o := claimed()
+			o.Node.Unschedulable = false
+			o.Node.EvictablePods = 2
+			return o
+		}, Action{Kind: Claim, Reason: "node not cordoned"}},
+		{"not ready claimed node need not be cordoned to shut down", func() Observed {
+			o := claimed()
+			o.Node.Unschedulable, o.Node.Ready = false, false
+			return o
+		}, Action{Kind: Shutdown, RecordBootID: true}},
+
+		{"update config records boot id when none recorded", func() Observed {
+			o := claimed()
+			o.Linode.Status = LinodeOffline
+			return o
+		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24", RecordBootID: true}},
+		{"update config records boot id when the recorded one is from an older cycle", func() Observed {
+			o := claimed()
+			o.Linode.Status = LinodeOffline
+			o.Node.RecordedBootID = "boot-0"
+			return o
+		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24", RecordBootID: true}},
+		{"update config does not re-record the same boot id", func() Observed {
+			o := shutDown(claimed())
+			o.Linode.Status = LinodeOffline
+			return o
+		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24"}},
+
+		{"ready in-progress node waits while another is taken down", func() Observed {
+			o := claimed()
+			o.Cluster.InProgress = []string{"n1", "n2"}
+			o.Cluster.TakenDown = []string{"n2"}
+			return o
+		}, Action{Kind: Wait, Reason: "node taken down: n2", Blocked: BlockedClusterUnhealthy}},
+		{"two in progress, higher name waits", func() Observed {
+			o := claimed()
+			o.Node.Name = "n2"
+			o.Cluster.InProgress = []string{"n1", "n2"}
+			return o
+		}, Action{Kind: Wait, Reason: "node in progress: n1"}},
+		{"two in progress, lowest name goes", func() Observed {
+			o := claimed()
+			o.Cluster.InProgress = []string{"n1", "n2"}
+			return o
+		}, Action{Kind: Shutdown, RecordBootID: true}},
+		{"not ready node ignores tie-break and taken-down nodes", func() Observed {
+			o := claimed()
+			o.Node.Name, o.Node.Ready = "n2", false
+			o.Cluster.InProgress = []string{"n1", "n2"}
+			o.Cluster.TakenDown = []string{"n1"}
+			return o
+		}, Action{Kind: Shutdown, RecordBootID: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Decide(tt.obs(), policy); got != tt.want {
 				t.Errorf("got %+v\nwant %+v", got, tt.want)
 			}
 		})
