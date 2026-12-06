@@ -1,0 +1,19 @@
+# Binary
+linode-lke-vlan-controller
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment
+.env
+
+# Reference material
+tmp/
