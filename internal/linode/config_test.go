@@ -308,18 +308,17 @@ func TestSelectConfigActiveOnAnyInterface(t *testing.T) {
 
 func TestVLANAddress(t *testing.T) {
 	tests := []struct {
-		name    string
-		cfg     linodego.InstanceConfig
-		want    string
-		hasVLAN bool
+		name string
+		cfg  linodego.InstanceConfig
+		want string
 	}{
-		{"present", config(public(), vlanIface(vlan, "172.16.1.5/24")), "172.16.1.5/24", true},
-		{"other vlan only", config(public(), vlanIface("other", "10.9.0.2/24")), "", false},
-		{"none", config(public()), "", false},
-		{"present without address", config(public(), vlanIface(vlan, "")), "", true},
-		{"unparseable address", config(public(), vlanIface(vlan, "nonsense")), "", true},
-		{"address without prefix length", config(public(), vlanIface(vlan, "172.16.1.5")), "", true},
-		{"label on a non-vlan interface", config(linodego.InstanceConfigInterface{Purpose: linodego.InterfacePurposePublic, Label: vlan}), "", false},
+		{"present", config(public(), vlanIface(vlan, "172.16.1.5/24")), "172.16.1.5/24"},
+		{"other vlan only", config(public(), vlanIface("other", "10.9.0.2/24")), ""},
+		{"none", config(public()), ""},
+		{"present without address", config(public(), vlanIface(vlan, "")), ""},
+		{"unparseable address", config(public(), vlanIface(vlan, "nonsense")), ""},
+		{"address without prefix length", config(public(), vlanIface(vlan, "172.16.1.5")), ""},
+		{"label on a non-vlan interface", config(linodego.InstanceConfigInterface{Purpose: linodego.InterfacePurposePublic, Label: vlan}), ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -327,9 +326,15 @@ func TestVLANAddress(t *testing.T) {
 			if tt.want == "" && got.IsValid() || tt.want != "" && got.String() != tt.want {
 				t.Errorf("VLANAddress = %v, want %q", got, tt.want)
 			}
-			if HasVLAN(tt.cfg, vlan) != tt.hasVLAN {
-				t.Errorf("HasVLAN = %v, want %v", !tt.hasVLAN, tt.hasVLAN)
-			}
 		})
+	}
+}
+
+func TestBuildable(t *testing.T) {
+	if err := Buildable(config(public()), vlan); err != nil {
+		t.Errorf("public config: %v", err)
+	}
+	if err := Buildable(config(public(), vpc(false), vlanIface("other", "10.9.0.2/24")), vlan); err == nil {
+		t.Error("expected an error for a config with no room for the VLAN")
 	}
 }

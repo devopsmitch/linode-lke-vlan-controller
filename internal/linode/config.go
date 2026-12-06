@@ -61,17 +61,6 @@ func VLANAddress(cfg linodego.InstanceConfig, vlan string) netip.Prefix {
 	return netip.Prefix{}
 }
 
-// HasVLAN reports whether the config has an interface for the VLAN, with or
-// without an address.
-func HasVLAN(cfg linodego.InstanceConfig, vlan string) bool {
-	for _, i := range cfg.Interfaces {
-		if isVLAN(i.Purpose, i.Label, vlan) {
-			return true
-		}
-	}
-	return false
-}
-
 // BuildVLANConfig returns update options that add the VLAN interface with the
 // given address and leave everything else in cfg as it is. It replaces any
 // existing interface for the same VLAN. cfg is not modified.
@@ -82,6 +71,16 @@ func BuildVLANConfig(cfg linodego.InstanceConfig, vlan string, addr netip.Prefix
 	if !addr.IsValid() || !addr.Addr().Is4() {
 		return linodego.InstanceConfigUpdateOptions{}, fmt.Errorf("invalid VLAN address %v", addr)
 	}
+	return buildVLANConfig(cfg, vlan, addr)
+}
+
+// Buildable reports whether the VLAN could be added to cfg, whatever the address.
+func Buildable(cfg linodego.InstanceConfig, vlan string) error {
+	_, err := buildVLANConfig(cfg, vlan, netip.MustParsePrefix("0.0.0.0/32"))
+	return err
+}
+
+func buildVLANConfig(cfg linodego.InstanceConfig, vlan string, addr netip.Prefix) (linodego.InstanceConfigUpdateOptions, error) {
 	opts := cfg.GetUpdateOptions()
 	var ifaces []linodego.InstanceConfigInterfaceCreateOptions
 	var routed bool

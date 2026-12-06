@@ -15,7 +15,7 @@ var (
 	ErrMismatch = errors.New("linode does not match node")
 )
 
-// InstanceAPI is the part of linodego.Client that Resolve uses.
+// InstanceAPI is the part of linodego.Client that resolve uses.
 type InstanceAPI interface {
 	GetInstance(ctx context.Context, linodeID int) (*linodego.Instance, error)
 	ListInstances(ctx context.Context, opts *linodego.ListOptions) ([]linodego.Instance, error)
@@ -23,11 +23,11 @@ type InstanceAPI interface {
 
 var _ InstanceAPI = (*linodego.Client)(nil)
 
-// Resolve finds the Linode behind a Kubernetes node. The node's providerID
+// resolve finds the Linode behind a Kubernetes node. The node's providerID
 // (linode://<id>) is exact, so it is used when present. LKE names nodes after
 // their Linode, so a providerID that points at a Linode with a different label
 // is refused rather than trusted. Without a providerID it looks up the label.
-func Resolve(ctx context.Context, api InstanceAPI, nodeName, providerID string) (*linodego.Instance, error) {
+func resolve(ctx context.Context, api InstanceAPI, nodeName, providerID string) (*linodego.Instance, error) {
 	if providerID == "" {
 		return byLabel(ctx, api, nodeName)
 	}

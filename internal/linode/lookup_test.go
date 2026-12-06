@@ -42,7 +42,7 @@ func inst(id int, label string) linodego.Instance { return linodego.Instance{ID:
 
 func TestResolveByProviderID(t *testing.T) {
 	api := &fakeAPI{byID: map[int]linodego.Instance{7: inst(7, "node-a")}}
-	got, err := Resolve(context.Background(), api, "node-a", "linode://7")
+	got, err := resolve(context.Background(), api, "node-a", "linode://7")
 	if err != nil || got.ID != 7 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -53,7 +53,7 @@ func TestResolveByProviderID(t *testing.T) {
 
 func TestResolveByLabel(t *testing.T) {
 	api := &fakeAPI{all: []linodego.Instance{inst(7, "node-a")}}
-	got, err := Resolve(context.Background(), api, "node-a", "")
+	got, err := resolve(context.Background(), api, "node-a", "")
 	if err != nil || got.ID != 7 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -88,7 +88,7 @@ func TestResolveErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := Resolve(context.Background(), tt.api, "node-a", tt.providerID)
+			got, err := resolve(context.Background(), tt.api, "node-a", tt.providerID)
 			if err == nil {
 				t.Fatalf("got %+v, want error", got)
 			}
@@ -104,7 +104,7 @@ func TestResolveErrors(t *testing.T) {
 
 func TestResolveAPIErrorIsNotNotFound(t *testing.T) {
 	api := &fakeAPI{getErr: &linodego.Error{Code: http.StatusInternalServerError, Message: "oops"}}
-	_, err := Resolve(context.Background(), api, "node-a", "linode://7")
+	_, err := resolve(context.Background(), api, "node-a", "linode://7")
 	if err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("err = %v, a server error must not look like a missing Linode", err)
 	}
