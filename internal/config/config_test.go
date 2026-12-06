@@ -33,8 +33,8 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !c.ApplyChanges || !c.DrainEnabled || c.CreateNamespaceIfMissing {
-		t.Errorf("bool defaults wrong: apply=%v drain=%v create=%v", c.ApplyChanges, c.DrainEnabled, c.CreateNamespaceIfMissing)
+	if !c.ApplyChanges || !c.DrainEnabled {
+		t.Errorf("bool defaults wrong: apply=%v drain=%v", c.ApplyChanges, c.DrainEnabled)
 	}
 	if c.Namespace != "default" || c.LeaseName != "linode-lke-vlan-controller-leader" {
 		t.Errorf("string defaults wrong: %q %q", c.Namespace, c.LeaseName)
@@ -77,15 +77,14 @@ func TestFromEnv(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	c, err := Load(env(base(map[string]string{
-		"MY_NAMESPACE":                "ns",
-		"MY_POD_NAME":                 "pod-1",
-		"MY_NODE_NAME":                "node-1",
-		"APPLY_CHANGES":               "off",
-		"DRAIN_ENABLED":               "No",
-		"CREATE_NAMESPACE_IF_MISSING": "YES",
-		"POLL_INTERVAL_SECONDS":       "5",
-		"EXCLUDE_LABEL_KEY":           "lke-vlan-exclude",
-		"VLAN_CIDR":                   "172.16.1.7/24",
+		"MY_NAMESPACE":          "ns",
+		"MY_POD_NAME":           "pod-1",
+		"MY_NODE_NAME":          "node-1",
+		"APPLY_CHANGES":         "off",
+		"DRAIN_ENABLED":         "No",
+		"POLL_INTERVAL_SECONDS": "5",
+		"EXCLUDE_LABEL_KEY":     "lke-vlan-exclude",
+		"VLAN_CIDR":             "172.16.1.7/24",
 	})))
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +92,7 @@ func TestLoadOverrides(t *testing.T) {
 	if c.Namespace != "ns" || c.PodName != "pod-1" || c.NodeName != "node-1" {
 		t.Errorf("identity wrong: %+v", c)
 	}
-	if c.ApplyChanges || c.DrainEnabled || !c.CreateNamespaceIfMissing {
+	if c.ApplyChanges || c.DrainEnabled {
 		t.Errorf("bools wrong")
 	}
 	if c.PollInterval != 5*time.Second || c.ExcludeLabelKey != "lke-vlan-exclude" {

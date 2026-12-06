@@ -38,8 +38,7 @@ type Config struct {
 	RenewInterval time.Duration
 	PollInterval  time.Duration
 
-	ApplyChanges             bool
-	CreateNamespaceIfMissing bool
+	ApplyChanges bool
 
 	DrainEnabled bool
 	DrainTimeout time.Duration
@@ -71,8 +70,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		RenewInterval: l.seconds("RENEW_INTERVAL_SECONDS", 10),
 		PollInterval:  l.seconds("POLL_INTERVAL_SECONDS", 60),
 
-		ApplyChanges:             l.boolean("APPLY_CHANGES", true),
-		CreateNamespaceIfMissing: l.boolean("CREATE_NAMESPACE_IF_MISSING", false),
+		ApplyChanges: l.boolean("APPLY_CHANGES", true),
 
 		DrainEnabled: l.boolean("DRAIN_ENABLED", true),
 		DrainTimeout: l.seconds("DRAIN_TIMEOUT", 120),
