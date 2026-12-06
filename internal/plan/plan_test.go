@@ -43,8 +43,8 @@ func claimed() Observed {
 	return o
 }
 
-// shutDown marks the node as shut down from boot-1, as recorded before Shutdown.
-func shutDown(o Observed) Observed {
+// bootIssued marks a Boot as issued from boot-1, as recorded just before it.
+func bootIssued(o Observed) Observed {
 	o.Node.RecordedBootID = "boot-1"
 	return o
 }
@@ -57,6 +57,7 @@ func drainStarted(o Observed, ago time.Duration) Observed {
 // withVLAN turns o into a node whose Linode config already has the VLAN.
 func withVLAN(o Observed) Observed {
 	o.Linode.VLANIPAM = attached
+	o.Linode.VLANIPUsable = true
 	return o
 }
 
@@ -93,45 +94,56 @@ func TestDecide(t *testing.T) {
 			o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.5_24"
 			return o
 		}, Action{Kind: Done}},
-		{"completed but vlan-ip label wrong is repaired", func() Observed {
+		{"completed but vlan-ip label differs from config: cycle again", func() Observed {
 			o := withVLAN(healthy())
 			o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.9_24"
 			return o
-		}, Action{Kind: Finalize}},
+		}, Action{Kind: Claim}},
 
 		// Rule 3: late-Ready node gets its label (problem 2)
-		{"vlan, running, ready, never claimed", func() Observed { return withVLAN(healthy()) },
-			Action{Kind: Finalize}},
+		{"vlan in config, running, ready, never claimed: cycle to make it live", func() Observed { return withVLAN(healthy()) },
+			Action{Kind: Claim}},
 		{"vlan, running, ready, boot id changed", func() Observed {
-			o := withVLAN(shutDown(claimed()))
+			o := withVLAN(bootIssued(claimed()))
 			o.Node.BootID = "boot-2"
 			return o
 		}, Action{Kind: Finalize}},
-		{"legacy pending_reboot finalizes", func() Observed {
-			o := withVLAN(healthy())
+		{"legacy pending_reboot with no recorded boot is cycled", func() Observed {
+			o := withVLAN(claimed())
 			o.Node.Status = StatusPendingReboot
 			return o
-		}, Action{Kind: Finalize}},
+		}, Action{Kind: Shutdown}},
 
 		// Rule 3a: stale Ready right after boot
-		{"vlan, running, stale ready, same boot id", func() Observed { return withVLAN(shutDown(claimed())) },
+		{"vlan, running, stale ready, same boot id", func() Observed { return withVLAN(bootIssued(claimed())) },
 			Action{Kind: Wait, Reason: "node has not rebooted"}},
 		{"vlan, running, ready, boot id unreadable", func() Observed {
-			o := withVLAN(shutDown(claimed()))
+			o := withVLAN(bootIssued(claimed()))
 			o.Node.BootID = ""
 			return o
 		}, Action{Kind: Wait, Reason: "node has not rebooted"}},
 
 		// Rule 4: Linode left offline (problem 1)
-		{"vlan, offline, claimed", func() Observed {
+		{"vlan, offline, claimed: boot and record boot id", func() Observed {
 			o := withVLAN(claimed())
 			o.Linode.Status = LinodeOffline
 			return o
-		}, Action{Kind: Boot}},
+		}, Action{Kind: Boot, RecordBootID: true}},
 		{"vlan, offline, claimed, node already NotReady", func() Observed {
 			o := withVLAN(claimed())
 			o.Linode.Status = LinodeOffline
 			o.Node.Ready = false
+			return o
+		}, Action{Kind: Boot, RecordBootID: true}},
+		{"vlan, offline, boot id already recorded: boot, no re-record", func() Observed {
+			o := bootIssued(withVLAN(claimed()))
+			o.Linode.Status = LinodeOffline
+			return o
+		}, Action{Kind: Boot}},
+		{"vlan, offline, boot id unknown: boot anyway, never leave it offline", func() Observed {
+			o := withVLAN(claimed())
+			o.Linode.Status = LinodeOffline
+			o.Node.BootID = ""
 			return o
 		}, Action{Kind: Boot}},
 		{"vlan, offline, not claimed", func() Observed {
@@ -141,11 +153,16 @@ func TestDecide(t *testing.T) {
 		}, Action{Kind: Wait, Reason: "linode offline, not claimed by controller"}},
 
 		// Rule 5
-		{"vlan, running, not ready", func() Observed {
-			o := withVLAN(claimed())
+		{"vlan, running, not ready, boot issued: wait", func() Observed {
+			o := bootIssued(withVLAN(claimed()))
 			o.Node.Ready = false
 			return o
 		}, Action{Kind: Wait, Reason: "node not ready"}},
+		{"vlan, running, not ready, boot never issued: shut down", func() Observed {
+			o := withVLAN(claimed())
+			o.Node.Ready = false
+			return o
+		}, Action{Kind: Shutdown}},
 
 		// Rule 7
 		{"no vlan, offline, claimed: first free ip", func() Observed {
@@ -154,7 +171,7 @@ func TestDecide(t *testing.T) {
 			o.Node.Ready = false
 			o.Cluster.UsedIPs = ips("172.16.1.1", "172.16.1.2")
 			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.3/24", RecordBootID: true}},
+		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.3/24"}},
 		{"no vlan, offline, not claimed", func() Observed {
 			o := healthy()
 			o.Linode.Status = LinodeOffline
@@ -169,13 +186,13 @@ func TestDecide(t *testing.T) {
 			o.Node.EvictablePods = 3
 			return o
 		}, Action{Kind: Drain, Reason: "3 pods left"}},
-		{"claimed, no pods: shutdown records boot id", func() Observed { return claimed() },
-			Action{Kind: Shutdown, RecordBootID: true}},
+		{"claimed, no pods: shutdown", func() Observed { return claimed() },
+			Action{Kind: Shutdown}},
 		{"claimed, pods left, drain timed out: shutdown with warning", func() Observed {
 			o := drainStarted(claimed(), 2*time.Minute)
 			o.Node.EvictablePods = 2
 			return o
-		}, Action{Kind: Shutdown, RecordBootID: true, Warning: "drain timed out with 2 pods left"}},
+		}, Action{Kind: Shutdown, Warning: "drain timed out with 2 pods left"}},
 		{"claimed, pods left, just inside timeout: drain", func() Observed {
 			o := drainStarted(claimed(), 2*time.Minute-time.Second)
 			o.Node.EvictablePods = 2
@@ -282,7 +299,7 @@ func TestDecidePolicy(t *testing.T) {
 		o.Node.EvictablePods = 3
 		p := policy
 		p.DrainEnabled = false
-		if got := Decide(o, p); got != (Action{Kind: Shutdown, RecordBootID: true}) {
+		if got := Decide(o, p); got != (Action{Kind: Shutdown}) {
 			t.Errorf("got %+v, want shutdown", got)
 		}
 	})
@@ -328,13 +345,13 @@ func TestDecideStuckStates(t *testing.T) {
 			o.Node.Ready = false
 			o.Node.EvictablePods = 4
 			return o
-		}, policy, Action{Kind: Shutdown, RecordBootID: true}},
+		}, policy, Action{Kind: Shutdown}},
 		{"not ready claimed node shuts down even if others unhealthy", func() Observed {
 			o := claimed()
 			o.Node.Ready = false
 			o.Cluster.Unhealthy = []string{"n2"}
 			return o
-		}, policy, Action{Kind: Shutdown, RecordBootID: true}},
+		}, policy, Action{Kind: Shutdown}},
 
 		{"shutdown waits while another node is down", func() Observed {
 			o := claimed()
@@ -362,19 +379,19 @@ func TestDecideStuckStates(t *testing.T) {
 			o := drainStarted(claimed(), 10*time.Minute)
 			o.Node.EvictablePods = 1
 			return o
-		}, policy, Action{Kind: Shutdown, RecordBootID: true, Warning: "drain timed out with 1 pods left"}},
+		}, policy, Action{Kind: Shutdown, Warning: "drain timed out with 1 pods left"}},
 		{"shutdown refused when boot id unknown", func() Observed {
 			o := claimed()
 			o.Node.BootID = ""
 			return o
-		}, policy, Action{Kind: Wait, Reason: "boot id unknown"}},
-		{"stale recorded boot id on an unclaimed node does not block finalize", func() Observed {
+		}, policy, Action{Kind: Wait, Reason: "boot id unknown", Blocked: BlockedBootIDUnknown}},
+		{"leftover boot id on an unclaimed node is ignored: cycle", func() Observed {
 			o := withVLAN(healthy())
 			o.Node.RecordedBootID = "boot-1"
 			return o
-		}, policy, Action{Kind: Finalize}},
+		}, policy, Action{Kind: Claim}},
 		{"unrelated reboot between claim and shutdown cannot finalize early", func() Observed {
-			o := withVLAN(shutDown(claimed()))
+			o := withVLAN(bootIssued(claimed()))
 			o.Node.BootID = "boot-1"
 			return o
 		}, policy, Action{Kind: Wait, Reason: "node has not rebooted"}},
@@ -424,24 +441,19 @@ func TestDecideReviewFindings(t *testing.T) {
 			o := claimed()
 			o.Node.Unschedulable, o.Node.Ready = false, false
 			return o
-		}, Action{Kind: Shutdown, RecordBootID: true}},
+		}, Action{Kind: Shutdown}},
 
-		{"update config records boot id when none recorded", func() Observed {
+		{"update config does not record boot id", func() Observed {
 			o := claimed()
-			o.Linode.Status = LinodeOffline
-			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24", RecordBootID: true}},
-		{"update config records boot id when the recorded one is from an older cycle", func() Observed {
-			o := claimed()
-			o.Linode.Status = LinodeOffline
-			o.Node.RecordedBootID = "boot-0"
-			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24", RecordBootID: true}},
-		{"update config does not re-record the same boot id", func() Observed {
-			o := shutDown(claimed())
 			o.Linode.Status = LinodeOffline
 			return o
 		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24"}},
+		{"boot records boot id from an older cycle's value", func() Observed {
+			o := withVLAN(claimed())
+			o.Linode.Status = LinodeOffline
+			o.Node.RecordedBootID = "boot-0"
+			return o
+		}, Action{Kind: Boot, RecordBootID: true}},
 
 		{"ready in-progress node waits while another is taken down", func() Observed {
 			o := claimed()
@@ -459,18 +471,90 @@ func TestDecideReviewFindings(t *testing.T) {
 			o := claimed()
 			o.Cluster.InProgress = []string{"n1", "n2"}
 			return o
-		}, Action{Kind: Shutdown, RecordBootID: true}},
+		}, Action{Kind: Shutdown}},
 		{"not ready node ignores tie-break and taken-down nodes", func() Observed {
 			o := claimed()
 			o.Node.Name, o.Node.Ready = "n2", false
 			o.Cluster.InProgress = []string{"n1", "n2"}
 			o.Cluster.TakenDown = []string{"n1"}
 			return o
-		}, Action{Kind: Shutdown, RecordBootID: true}},
+		}, Action{Kind: Shutdown}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := Decide(tt.obs(), policy); got != tt.want {
+				t.Errorf("got %+v\nwant %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A VLAN interface added outside the controller, for example in the Linode
+// console. It is in the config but only live after a boot, which we can only
+// prove for boots we issued.
+func TestDecideConsoleEdits(t *testing.T) {
+	exhausted := policy
+	exhausted.CIDR = netip.MustParsePrefix("10.0.0.0/30")
+	full := ips("10.0.0.1", "10.0.0.2")
+
+	tests := []struct {
+		name string
+		obs  func() Observed
+		pol  Policy
+		want Action
+	}{
+		{"running, never claimed: cycle", func() Observed { return withVLAN(healthy()) },
+			policy, Action{Kind: Claim}},
+		{"running, never claimed, usable ip: no allocation needed even if cidr is full", func() Observed {
+			o := withVLAN(healthy())
+			o.Cluster.UsedIPs = full
+			return o
+		}, exhausted, Action{Kind: Claim}},
+		{"running, never claimed, unusable ip, cidr full: blocked", func() Observed {
+			o := withVLAN(healthy())
+			o.Linode.VLANIPUsable = false
+			o.Cluster.UsedIPs = full
+			return o
+		}, exhausted, Action{Kind: Wait, Reason: "no free address in CIDR", Blocked: BlockedCIDRExhausted}},
+		{"edited while we drain it: keep draining", func() Observed {
+			o := withVLAN(claimed())
+			o.Node.EvictablePods = 2
+			return o
+		}, policy, Action{Kind: Drain, Reason: "2 pods left", StartDrain: true}},
+		{"edited, user rebooted, never claimed: cycle", func() Observed {
+			o := withVLAN(healthy())
+			o.Node.BootID = "boot-2"
+			return o
+		}, policy, Action{Kind: Claim}},
+		{"left offline, never claimed: do not boot", func() Observed {
+			o := withVLAN(healthy())
+			o.Linode.Status = LinodeOffline
+			return o
+		}, policy, Action{Kind: Wait, Reason: "linode offline, not claimed by controller"}},
+		{"unusable ip, claimed, offline: rewrite", func() Observed {
+			o := withVLAN(claimed())
+			o.Linode.VLANIPUsable = false
+			o.Linode.Status = LinodeOffline
+			return o
+		}, policy, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24"}},
+		{"usable ip, claimed, offline: keep it and boot", func() Observed {
+			o := withVLAN(claimed())
+			o.Linode.Status = LinodeOffline
+			return o
+		}, policy, Action{Kind: Boot, RecordBootID: true}},
+		{"edited after we issued boot, still on old boot: wait", func() Observed {
+			o := bootIssued(withVLAN(claimed()))
+			return o
+		}, policy, Action{Kind: Wait, Reason: "node has not rebooted"}},
+		{"rebooted after we issued boot: finalize", func() Observed {
+			o := bootIssued(withVLAN(claimed()))
+			o.Node.BootID = "boot-2"
+			return o
+		}, policy, Action{Kind: Finalize}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Decide(tt.obs(), tt.pol); got != tt.want {
 				t.Errorf("got %+v\nwant %+v", got, tt.want)
 			}
 		})

@@ -37,7 +37,7 @@ type Node struct {
 	VLANIP string // vlan-ip label
 
 	BootID         string // status.nodeInfo.bootID now
-	RecordedBootID string // annotation written just before Shutdown, empty if none
+	RecordedBootID string // annotation written just before Boot, empty if none
 	DrainStarted   time.Time
 
 	Unschedulable bool
@@ -58,6 +58,10 @@ type Linode struct {
 	Status   LinodeStatus
 	VLANIPAM netip.Prefix // set only when the config has our VLAN with an ipam_address
 
+	// VLANIPUsable is true when the config's VLAN address is inside the CIDR,
+	// not excluded and not held by another node. Otherwise it is rewritten.
+	VLANIPUsable bool
+
 	// ConfigBuildable is true when the config with the VLAN added can be built
 	// from the current one. A node is never claimed while this is false.
 	ConfigBuildable bool
@@ -70,8 +74,9 @@ type Cluster struct {
 	Unhealthy  []string // target nodes not in progress that are NotReady or cordoned, may include this node
 	UsedIPs    map[netip.Addr]struct{}
 
-	// TakenDown lists in-progress nodes whose shutdown has begun: a bootID is
-	// recorded or the Linode is not running. May include this node.
+	// TakenDown lists in-progress nodes that are physically down: Linode not
+	// running, or booted but still NotReady or still on the recorded bootID.
+	// May include this node.
 	TakenDown []string
 
 	// AlternateReadyNode is true when a schedulable Ready node other than this one exists.

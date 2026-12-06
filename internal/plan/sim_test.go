@@ -14,6 +14,7 @@ import (
 type simNode struct {
 	linode        LinodeStatus
 	vlan          netip.Prefix
+	live          bool // the VLAN interface is up: set by a boot with the VLAN in the config
 	kubeletUp     bool
 	ready         bool // what the API server shows
 	staleTicks    int
@@ -61,7 +62,7 @@ func (w *world) observed(name string) Observed {
 			Unschedulable: n.unschedulable, CordonOwned: n.cordonOwned,
 			HostsController: w.hostsOn == name,
 		},
-		Linode:  Linode{Found: true, Status: n.linode, VLANIPAM: n.vlan, ConfigBuildable: true},
+		Linode:  Linode{Found: true, Status: n.linode, VLANIPAM: n.vlan, VLANIPUsable: n.vlan.IsValid(), ConfigBuildable: true},
 		Cluster: Cluster{UsedIPs: map[netip.Addr]struct{}{}},
 	}
 	for _, other := range w.names {
@@ -72,7 +73,7 @@ func (w *world) observed(name string) Observed {
 		inProgress := m.status == StatusPendingBoot
 		if inProgress {
 			o.Cluster.InProgress = append(o.Cluster.InProgress, other)
-			if m.recorded != "" || m.linode != LinodeRunning {
+			if m.linode != LinodeRunning || !m.ready || (m.recorded != "" && m.bootID == m.recorded) {
 				o.Cluster.TakenDown = append(o.Cluster.TakenDown, other)
 			}
 		} else if !m.ready || m.unschedulable {
@@ -96,7 +97,7 @@ func (w *world) steps(name string, a Action) []func() {
 	switch a.Kind {
 	case Claim:
 		return []func(){
-			func() { n.status = StatusPendingBoot },
+			func() { n.status, n.recorded, n.drainStarted = StatusPendingBoot, "", time.Time{} },
 			func() { n.unschedulable, n.cordonOwned = true, true },
 		}
 	case Drain:
@@ -117,26 +118,28 @@ func (w *world) steps(name string, a Action) []func() {
 		return []func(){
 			func() {
 				w.mustBeCordoned(name, a)
+				n.linode, n.kubeletUp, n.staleTicks = "shutting_down", false, w.stale
+			},
+		}
+	case UpdateConfig:
+		return []func(){func() { n.vlan = netip.MustParsePrefix(a.IPAM) }}
+	case Boot:
+		return []func(){
+			func() {
 				if a.RecordBootID {
 					n.recorded = n.bootID
 				}
 			},
-			func() { n.linode, n.kubeletUp, n.staleTicks = "shutting_down", false, w.stale },
+			func() { n.linode, n.bootDelay = "booting", 2 },
 		}
-	case UpdateConfig:
-		return []func(){func() {
-			if a.RecordBootID {
-				n.recorded = n.bootID
-			}
-			n.vlan = netip.MustParsePrefix(a.IPAM)
-		}}
-	case Boot:
-		return []func(){func() { n.linode, n.bootDelay = "booting", 2 }}
 	case Finalize:
 		return []func(){
 			func() {
 				if !n.kubeletUp {
 					w.t.Errorf("finalize on %s while its kubelet is down", name)
+				}
+				if !n.live {
+					w.t.Errorf("finalize on %s but its VLAN interface is not live", name)
 				}
 				n.vlanIP = VLANIPLabel(n.vlan)
 				n.status = StatusCompleted
@@ -199,7 +202,7 @@ func (w *world) tick() {
 			if n.bootDelay--; n.bootDelay == 0 {
 				n.boots++
 				n.bootID = fmt.Sprintf("boot-%d", n.boots)
-				n.kubeletUp, n.ready = true, true
+				n.kubeletUp, n.ready, n.live = true, true, n.vlan.IsValid()
 			}
 		}
 	}
@@ -263,6 +266,33 @@ func TestSimRollsPool(t *testing.T) {
 					w := newWorld(t, "n1", "n2", "n3")
 					w.stale, w.hostsOn, w.pdb = stale, hosts, pdb
 					if !w.run(300, -1, 0) {
+						t.Fatalf("did not converge: %+v", w.nodes)
+					}
+					w.checkIPs()
+				})
+			}
+		}
+	}
+}
+
+// VLAN interfaces added outside the controller: in the config, not live.
+func TestSimConsoleEdits(t *testing.T) {
+	edits := map[string]map[string]string{
+		"one node":    {"n1": "172.16.1.9/24"},
+		"all nodes":   {"n1": "172.16.1.7/24", "n2": "172.16.1.8/24", "n3": "172.16.1.9/24"},
+		"host node":   {"n2": "172.16.1.9/24"},
+		"dup of next": {"n1": "172.16.1.1/24"},
+	}
+	for name, cfg := range edits {
+		for tick := -1; tick < 40; tick++ {
+			for step := 0; step < 2; step++ {
+				t.Run(fmt.Sprintf("%s tick=%d step=%d", name, tick, step), func(t *testing.T) {
+					w := newWorld(t, "n1", "n2", "n3")
+					w.stale, w.hostsOn = 10, "n2"
+					for n, ip := range cfg {
+						w.nodes[n].vlan = netip.MustParsePrefix(ip)
+					}
+					if !w.run(300, tick, step) {
 						t.Fatalf("did not converge: %+v", w.nodes)
 					}
 					w.checkIPs()

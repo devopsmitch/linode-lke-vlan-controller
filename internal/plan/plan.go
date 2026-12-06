@@ -21,7 +21,7 @@ const (
 	Shutdown     Kind = "shutdown"
 	UpdateConfig Kind = "update-config"
 	Boot         Kind = "boot"
-	Finalize     Kind = "finalize"
+	Finalize     Kind = "finalize" // vlan-ip and completed labels, uncordon our cordon, clear annotations
 	HandOff      Kind = "hand-off" // release lease and delete own pod
 )
 
@@ -31,6 +31,7 @@ const (
 	BlockedCIDRExhausted    = "cidr_exhausted"
 	BlockedNoAlternateNode  = "no_alternate_node"
 	BlockedConfigInvalid    = "config_invalid"
+	BlockedBootIDUnknown    = "boot_id_unknown"
 )
 
 type Action struct {
@@ -42,9 +43,15 @@ type Action struct {
 	// StartDrain on Drain: record the drain start time. The timeout counts from here.
 	StartDrain bool
 
-	// RecordBootID on Shutdown and UpdateConfig: patch the node's current bootID
-	// into the annotation first. On Shutdown, do not call the Linode API if that fails.
+	// RecordBootID on Boot: patch the node's current bootID (the boot being
+	// ended, since the Linode is offline) into the annotation before calling the
+	// Linode API, and do not boot if that fails. An annotation on a running
+	// Linode therefore proves a boot was issued.
 	RecordBootID bool
+
+	// act applies Claim and Finalize as one Node patch each. If it cannot, Claim
+	// clears the annotations before it sets the status label, and Finalize
+	// clears them last.
 
 	Warning string // non-empty: emit a warning event
 }
@@ -60,24 +67,40 @@ func Decide(o Observed, p Policy) Action {
 	case l.Status != LinodeRunning && l.Status != LinodeOffline:
 		return wait("linode %s", l.Status)
 	case l.HasVLAN():
-		return decideAttached(o)
+		return decideAttached(o, p)
 	}
 	return decideDetached(o, p)
 }
 
-func decideAttached(o Observed) Action {
+// decideAttached handles a Linode whose config already has the VLAN. That does
+// not mean the interface is live, because it only is after a boot. Finalize
+// therefore needs proof that this controller shut the node down and it has since
+// rebooted. Anything else (a console edit, a Linode left offline) gets a normal cycle.
+func decideAttached(o Observed, p Policy) Action {
 	n, l := o.Node, o.Linode
 	switch {
-	case n.Ready && n.Status == StatusCompleted && n.VLANIP == VLANIPLabel(l.VLANIPAM) &&
-		!(n.Unschedulable && n.CordonOwned): // a crash in Finalize can leave our cordon behind
+	case n.Ready && n.Status == StatusCompleted && n.VLANIP == VLANIPLabel(l.VLANIPAM):
+		if n.Unschedulable && n.CordonOwned { // a crash in Finalize can leave our cordon behind
+			return Action{Kind: Finalize}
+		}
 		return Action{Kind: Done}
-	case l.Status == LinodeOffline && n.InProgress():
-		return Action{Kind: Boot}
+	case !n.InProgress():
+		if l.Status == LinodeOffline {
+			return wait("linode offline, not claimed by controller")
+		}
+		return decideClaim(o, p)
 	case l.Status == LinodeOffline:
-		return wait("linode offline, not claimed by controller")
+		if !l.VLANIPUsable {
+			return updateConfig(o, p)
+		}
+		// Never block here: an unrecorded boot only costs one extra cycle,
+		// while a blocked Boot leaves the Linode offline.
+		return Action{Kind: Boot, RecordBootID: n.BootID != "" && n.BootID != n.RecordedBootID}
+	case n.RecordedBootID == "":
+		return decideShutdown(o, p)
 	case !n.Ready:
 		return wait("node not ready")
-	case n.InProgress() && n.RecordedBootID != "" && (n.BootID == "" || n.BootID == n.RecordedBootID):
+	case n.BootID == "" || n.BootID == n.RecordedBootID:
 		// A stale Ready from before the reboot still reports the old boot ID.
 		return wait("node has not rebooted")
 	}
@@ -85,18 +108,21 @@ func decideAttached(o Observed) Action {
 }
 
 func decideDetached(o Observed, p Policy) Action {
-	n, l, c := o.Node, o.Linode, o.Cluster
-
-	if n.InProgress() {
-		if l.Status == LinodeOffline {
-			return updateConfig(o, p)
-		}
+	n, l := o.Node, o.Linode
+	switch {
+	case n.InProgress() && l.Status == LinodeOffline:
+		return updateConfig(o, p)
+	case n.InProgress():
 		return decideShutdown(o, p)
-	}
-	if l.Status == LinodeOffline {
+	case l.Status == LinodeOffline:
 		return wait("linode offline, not claimed by controller")
 	}
+	return decideClaim(o, p)
+}
 
+// decideClaim handles a running node that is not in progress and needs a cycle.
+func decideClaim(o Observed, p Policy) Action {
+	n, l, c := o.Node, o.Linode, o.Cluster
 	if other := others(c.InProgress, n.Name); len(other) > 0 {
 		return wait("node in progress: %s", strings.Join(other, ", "))
 	}
@@ -109,8 +135,11 @@ func decideDetached(o Observed, p Policy) Action {
 		return wait("node not ready")
 	}
 	// Shutdown is the point of no return, so prove the node can finish first.
-	if _, blocked, ok := allocate(o, p); !ok {
-		return blocked
+	// A usable VLAN address already in the config needs no allocation.
+	if !l.HasVLAN() || !l.VLANIPUsable {
+		if _, blocked, ok := allocate(o, p); !ok {
+			return blocked
+		}
 	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
@@ -123,10 +152,7 @@ func updateConfig(o Observed, p Policy) Action {
 	if !ok {
 		return blocked
 	}
-	n := o.Node
-	// The kubelet is down, so this is the boot being ended. Covers a Linode
-	// that was shut down by something other than Shutdown.
-	return Action{Kind: UpdateConfig, IPAM: addr, RecordBootID: n.BootID != "" && n.BootID != n.RecordedBootID}
+	return Action{Kind: UpdateConfig, IPAM: addr}
 }
 
 // allocate picks the VLAN address for the node. When it can't, blocked
@@ -191,14 +217,21 @@ func decideShutdown(o Observed, p Policy) Action {
 	if n.HostsController {
 		return Action{Kind: HandOff, Warning: warning}
 	}
+	// Checked before shutting down: Boot needs it and cannot run without it.
 	if n.BootID == "" {
-		return wait("boot id unknown")
+		return blockedBootID()
 	}
-	return Action{Kind: Shutdown, RecordBootID: true, Warning: warning}
+	return Action{Kind: Shutdown, Warning: warning}
 }
 
 func wait(format string, args ...any) Action {
 	return Action{Kind: Wait, Reason: fmt.Sprintf(format, args...)}
+}
+
+func blockedBootID() Action {
+	a := wait("boot id unknown")
+	a.Blocked = BlockedBootIDUnknown
+	return a
 }
 
 func blockedNoAlternate() Action {
