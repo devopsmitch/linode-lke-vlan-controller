@@ -55,28 +55,34 @@ func (l *Loop) Run(ctx context.Context) error {
 	}
 }
 
-// Pass observes once, decides for every target and carries out the actions.
-// Targets are acted on one at a time; plan's one-node-at-a-time rules rely on
-// each decision being made from the same view.
+// Pass observes once, decides for every target and carries out at most one
+// mutating action. Every decision in a pass comes from the same view, which
+// cannot see what an earlier action in the pass changed, so acting twice could
+// claim two nodes at once. The next pass re-observes and decides again.
 func (l *Loop) Pass(ctx context.Context) error {
 	now := l.now()
 	pass, err := l.Observe(ctx, now)
 	if err != nil {
 		return err
 	}
-	var errs []error
+	defer func() {
+		if l.Health != nil {
+			l.Health.passed(l.now())
+		}
+	}()
 	for _, t := range pass.Targets {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		a := plan.Decide(t.Observed, l.Policy)
 		log := l.logger().With("node", t.Observed.Node.Name, "action", string(a.Kind))
+		passive := a.Kind == plan.Done || a.Kind == plan.Skip || a.Kind == plan.Wait
 		switch {
 		case t.Err != nil:
 			log.Warn("linode not found for node", "err", t.Err)
 		case a.Kind == plan.Wait:
 			log.Info("waiting", "reason", a.Reason, "blocked", a.Blocked)
-		case a.Kind != plan.Done && a.Kind != plan.Skip:
+		case !passive:
 			log.Info("acting", "reason", a.Reason, "ipam", a.IPAM)
 		}
 		err := l.Act.Do(ctx, t, a, pass.Targets)
@@ -85,13 +91,12 @@ func (l *Loop) Pass(ctx context.Context) error {
 		}
 		if err != nil {
 			log.Error("action failed", "err", err)
-			errs = append(errs, err)
+		}
+		if !passive {
+			return err
 		}
 	}
-	if l.Health != nil {
-		l.Health.passed(l.now())
-	}
-	return errors.Join(errs...)
+	return nil
 }
 
 func (l *Loop) now() time.Time {

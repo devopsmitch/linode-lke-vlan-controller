@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -105,15 +104,17 @@ func TestPassActsOnEveryNodeInOrderFromOneView(t *testing.T) {
 	}
 }
 
-func TestOneFailingNodeDoesNotStopTheOthers(t *testing.T) {
-	a := &fakeActor{fail: map[string]error{"n1": boom, "n3": fmt.Errorf("n3: %w", boom)}}
-	l := loop(observed(target("n1"), target("n2"), target("n3")), a)
+// A failing node does not block the others for good: plan keeps sending its
+// action, but a node that waits or is skipped does not use up the pass.
+func TestFailingNodeDoesNotBlockPassiveOnes(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n2": boom}}
+	l := loop(observed(target("n1", waiting), target("n2"), target("n3")), a)
 	err := l.Pass(ctx)
-	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "n3") {
-		t.Errorf("err = %v, want both failures", err)
+	if !errors.Is(err, boom) {
+		t.Errorf("err = %v, want the failure", err)
 	}
-	if len(a.calls()) != 3 {
-		t.Errorf("acted on %q, want all three nodes", a.calls())
+	if want := []string{"n1 wait", "n2 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted on %q, want %q", a.calls(), want)
 	}
 }
 
@@ -130,11 +131,11 @@ func TestObserveFailureActsOnNothing(t *testing.T) {
 
 func TestHandOffStopsThePassAtOnce(t *testing.T) {
 	a := &fakeActor{fail: map[string]error{"n2": act.ErrHandOff}}
-	l := loop(observed(target("n1"), target("n2"), target("n3")), a)
+	l := loop(observed(target("n1", waiting), target("n2"), target("n3")), a)
 	if err := l.Pass(ctx); !errors.Is(err, act.ErrHandOff) {
 		t.Fatalf("err = %v, want ErrHandOff", err)
 	}
-	if want := []string{"n1 claim", "n2 claim"}; !slices.Equal(a.calls(), want) {
+	if want := []string{"n1 wait", "n2 claim"}; !slices.Equal(a.calls(), want) {
 		t.Errorf("acted %q, want nothing after the hand-off", a.calls())
 	}
 	if err := l.Run(ctx); !errors.Is(err, act.ErrHandOff) {
@@ -142,19 +143,32 @@ func TestHandOffStopsThePassAtOnce(t *testing.T) {
 	}
 }
 
+// A hand-off returned by a passive action (act never does this, but the loop
+// must not depend on it) still ends the pass.
+func TestHandOffFromAnyActionEndsThePass(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n1": act.ErrHandOff}}
+	l := loop(observed(target("n1", waiting), target("n2")), a)
+	if err := l.Pass(ctx); !errors.Is(err, act.ErrHandOff) {
+		t.Errorf("err = %v, want ErrHandOff", err)
+	}
+	if want := []string{"n1 wait"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want nothing after the hand-off", a.calls())
+	}
+}
+
 func TestCancelledPassStopsBetweenNodes(t *testing.T) {
 	a := &fakeActor{}
 	cctx, cancel := context.WithCancel(ctx)
-	targets := []observe.Target{target("n1"), target("n2")}
+	targets := []observe.Target{target("n1", waiting), target("n2")}
 	l := loop(observed(targets...), a)
 	l.Act = actorFunc(func(c context.Context, tg observe.Target, ac plan.Action, p []observe.Target) error {
-		cancel() // the lease is lost while acting on n1
+		cancel() // the lease is lost while handling n1
 		return a.Do(c, tg, ac, p)
 	})
 	if err := l.Pass(cctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
-	if want := []string{"n1 claim"}; !slices.Equal(a.calls(), want) {
+	if want := []string{"n1 wait"}; !slices.Equal(a.calls(), want) {
 		t.Errorf("acted %q, want only n1", a.calls())
 	}
 }
@@ -274,3 +288,41 @@ func TestHealthDefaultClock(t *testing.T) {
 }
 
 func mustCIDR() netip.Prefix { return netip.MustParsePrefix("172.16.1.0/24") }
+
+// Seen live in observe-only mode: two healthy nodes both decided Claim in one
+// pass, because each saw the cluster before the other's action. Applied, that
+// would cordon both nodes of a two-node pool. A pass must do at most one thing.
+func TestAtMostOneMutatingActionPerPass(t *testing.T) {
+	a := &fakeActor{}
+	l := loop(observed(target("n1"), target("n2"), target("n3")), a)
+	if err := l.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"n1 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want only the first node", a.calls())
+	}
+}
+
+// Nodes that need nothing do not use up the pass.
+func TestPassSkipsPassiveNodesToFindTheAction(t *testing.T) {
+	a := &fakeActor{}
+	l := loop(observed(target("n1", excluded), target("n2", waiting), target("n3"), target("n4")), a)
+	if err := l.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"n1 skip", "n2 wait", "n3 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want %q", a.calls(), want)
+	}
+}
+
+// A failed action still ends the pass. The next pass re-observes first.
+func TestFailedActionEndsThePass(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n1": boom}}
+	l := loop(observed(target("n1"), target("n2")), a)
+	if err := l.Pass(ctx); !errors.Is(err, boom) {
+		t.Errorf("err = %v", err)
+	}
+	if want := []string{"n1 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want nothing after a failure in the same pass", a.calls())
+	}
+}
