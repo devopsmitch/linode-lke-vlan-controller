@@ -194,7 +194,8 @@ func TestLoadErrors(t *testing.T) {
 		{"bad int", map[string]string{"POLL_INTERVAL_SECONDS": "abc"}, "POLL_INTERVAL_SECONDS"},
 		{"zero int", map[string]string{"DRAIN_TIMEOUT": "0"}, "DRAIN_TIMEOUT"},
 		{"negative int", map[string]string{"BOOT_WAIT_TIMEOUT": "-1"}, "BOOT_WAIT_TIMEOUT"},
-		{"renew not below lease", map[string]string{"RENEW_INTERVAL_SECONDS": "30"}, "RENEW_INTERVAL_SECONDS must be less"},
+		{"renew equals lease", map[string]string{"RENEW_INTERVAL_SECONDS": "30"}, "at least 3 times"},
+		{"lease under 3x renew", map[string]string{"RENEW_INTERVAL_SECONDS": "11"}, "at least 3 times"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -209,9 +210,16 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+func TestLeaseMustBeThreeTimesRenew(t *testing.T) {
+	ok := map[string]string{"LEASE_DURATION_SECONDS": "30", "RENEW_INTERVAL_SECONDS": "10"}
+	if _, err := Load(env(base(ok))); err != nil {
+		t.Errorf("30s lease with 10s renew (the defaults) must be accepted: %v", err)
+	}
+}
+
 func TestLoadOneErrorPerProblem(t *testing.T) {
 	_, err := Load(env(base(map[string]string{"LEASE_DURATION_SECONDS": "abc"})))
-	if err == nil || strings.Contains(err.Error(), "must be less") {
+	if err == nil || strings.Contains(err.Error(), "at least 3 times") {
 		t.Errorf("err = %v, want only the LEASE_DURATION_SECONDS error", err)
 	}
 }

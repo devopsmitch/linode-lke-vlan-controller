@@ -92,8 +92,10 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.VLANCIDR = p
 	}
 
-	if c.RenewInterval > 0 && c.LeaseDuration > 0 && c.RenewInterval >= c.LeaseDuration {
-		l.errs = append(l.errs, errors.New("RENEW_INTERVAL_SECONDS must be less than LEASE_DURATION_SECONDS"))
+	// Leave room for a missed renewal and for the old leader to stop before a
+	// standby may take over. See the leader package.
+	if c.RenewInterval > 0 && c.LeaseDuration > 0 && c.LeaseDuration < 3*c.RenewInterval {
+		l.errs = append(l.errs, errors.New("LEASE_DURATION_SECONDS must be at least 3 times RENEW_INTERVAL_SECONDS"))
 	}
 
 	if err := errors.Join(l.errs...); err != nil {
