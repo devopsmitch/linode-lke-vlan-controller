@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -53,6 +54,79 @@ func (c Config) validate() error {
 // RetryPeriod/2 to stop (5s with the defaults).
 func (c Config) renewDeadline() time.Duration { return c.LeaseDuration / 2 }
 
+// stopLimit is how long work may take to return once cancelled. Beyond it a
+// standby may already be leading, so Run gives up with ErrWorkDidNotStop.
+func (c Config) stopLimit() time.Duration {
+	return c.LeaseDuration - c.RetryPeriod - c.renewDeadline()
+}
+
+var (
+	// ErrWorkDidNotStop means work kept running after the lease was lost. The
+	// caller must exit the process, which is the only way to stop it.
+	ErrWorkDidNotStop = errors.New("work did not stop after losing the lease")
+	// ErrNotLeader is returned by Check outside a term, or once the lease may
+	// have passed to another instance.
+	ErrNotLeader = errors.New("not the leader")
+)
+
+// Check reports whether a mutating call may go ahead. It fails closed: it
+// needs the context work was given, and the last successful renewal must be
+// within the renew deadline. That covers a process that was paused (GC, CPU
+// starvation) for long enough that its renew loop has not yet noticed the
+// lease is gone. Call it immediately before every mutating API call.
+func Check(ctx context.Context) error {
+	g, _ := ctx.Value(guardKey{}).(*guard)
+	if g == nil {
+		return ErrNotLeader
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrNotLeader, err)
+	}
+	last := g.renewed.Load()
+	if last == nil {
+		return ErrNotLeader
+	}
+	if age := time.Since(*last); age >= g.maxAge {
+		return fmt.Errorf("%w: last renewal %v ago", ErrNotLeader, age.Round(time.Millisecond))
+	}
+	return nil
+}
+
+type guardKey struct{}
+
+// guard records when this instance last renewed its own lease.
+type guard struct {
+	renewed atomic.Pointer[time.Time]
+	maxAge  time.Duration
+}
+
+// renewLock records each successful write of our own lease. The time is taken
+// before the request is sent, so it is never later than when a standby could
+// first observe the renewal.
+type renewLock struct {
+	resourcelock.Interface
+	g *guard
+}
+
+func (l renewLock) Create(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
+	return l.record(r, func() error { return l.Interface.Create(ctx, r) })
+}
+
+func (l renewLock) Update(ctx context.Context, r resourcelock.LeaderElectionRecord) error {
+	return l.record(r, func() error { return l.Interface.Update(ctx, r) })
+}
+
+func (l renewLock) record(r resourcelock.LeaderElectionRecord, write func() error) error {
+	sent := time.Now()
+	if err := write(); err != nil {
+		return err
+	}
+	if r.HolderIdentity == l.Identity() {
+		l.g.renewed.Store(&sent)
+	}
+	return nil
+}
+
 // Run blocks until ctx is done or work hands off.
 //
 // work runs only while this instance holds the lease. Its context is cancelled
@@ -64,7 +138,9 @@ func (c Config) renewDeadline() time.Duration { return c.LeaseDuration / 2 }
 //
 // The lease is released only after work has returned, so a standby never takes
 // over while one of our steps is still running. client-go's ReleaseOnCancel
-// releases without waiting, so it is not used.
+// releases without waiting, so it is not used. If work does not return within
+// the stop limit, Run returns ErrWorkDidNotStop without releasing, and the
+// caller must exit.
 func Run(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(context.Context)) error {
 	if err := cfg.validate(); err != nil {
 		return err
@@ -92,12 +168,13 @@ func term(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(co
 	// that can be scheduled after Run has returned, so the mutex, not a
 	// channel, is what proves work has stopped.
 	var mu sync.Mutex
+	g := &guard{maxAge: cfg.renewDeadline()}
 	le, err := leaderelection.NewLeaderElector(leaderelection.LeaderElectionConfig{
-		Lock: &resourcelock.LeaseLock{
+		Lock: renewLock{g: g, Interface: &resourcelock.LeaseLock{
 			LeaseMeta:  metav1.ObjectMeta{Namespace: cfg.Namespace, Name: cfg.Name},
 			Client:     cs.CoordinationV1(),
 			LockConfig: resourcelock.ResourceLockConfig{Identity: cfg.Identity},
-		},
+		}},
 		LeaseDuration: cfg.LeaseDuration,
 		RenewDeadline: cfg.renewDeadline(),
 		RetryPeriod:   cfg.RetryPeriod,
@@ -110,7 +187,7 @@ func term(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(co
 					return // started after the term ended
 				}
 				cfg.Logger.Info("acquired lease", "lease", cfg.Name, "identity", cfg.Identity)
-				work(lctx)
+				work(context.WithValue(lctx, guardKey{}, g))
 				if lctx.Err() == nil {
 					handOff = true
 				} else {
@@ -127,8 +204,14 @@ func term(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(co
 
 	le.Run(runCtx)
 	stop()
-	mu.Lock() // waits for work to return
+	if !waitLock(&mu, cfg.stopLimit()) {
+		// Work is still running and a standby may take over at any moment.
+		// Releasing now would hand over at once, so leave the lease to expire.
+		cfg.Logger.Error("work did not stop after losing the lease", "lease", cfg.Name, "identity", cfg.Identity, "limit", cfg.stopLimit())
+		return false, ErrWorkDidNotStop
+	}
 	defer mu.Unlock()
+	g.renewed.Store(nil)
 
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.renewDeadline())
 	defer cancel()
@@ -136,6 +219,23 @@ func term(ctx context.Context, cs kubernetes.Interface, cfg Config, work func(co
 		cfg.Logger.Warn("could not release lease, standby takes over when it expires", "lease", cfg.Name, "err", err)
 	}
 	return handOff, nil
+}
+
+// waitLock locks mu, giving up after d. On false mu stays locked by a
+// goroutine that will hold it once work returns, which no longer matters
+// because the caller is about to exit.
+func waitLock(mu *sync.Mutex, d time.Duration) bool {
+	locked := make(chan struct{})
+	go func() {
+		mu.Lock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // release gives the lease up if this instance still holds it. The update
