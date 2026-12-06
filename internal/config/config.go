@@ -2,6 +2,7 @@
 package config
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -62,7 +63,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		VLANName:    l.required("VLAN_NAME"),
 
 		Namespace: l.str("MY_NAMESPACE", "default"),
-		PodName:   l.str("MY_POD_NAME", fmt.Sprintf("local-dev-%d", os.Getpid())),
+		PodName:   l.podName(),
 		NodeName:  l.str("MY_NODE_NAME", ""),
 
 		LeaseName:     l.str("LEASE_NAME", "linode-lke-vlan-controller-leader"),
@@ -118,6 +119,24 @@ func (l *loader) str(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// podName is this instance's leader election identity, so it must be unique.
+// In a cluster it must come from MY_POD_NAME. A PID is no good: every
+// container's process is PID 1. Locally, hostname plus a random suffix.
+func (l *loader) podName() string {
+	if v := l.str("MY_POD_NAME", ""); v != "" {
+		return v
+	}
+	if l.get("KUBERNETES_SERVICE_HOST") != "" {
+		l.fail("MY_POD_NAME", "required when running in a cluster")
+		return ""
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "local"
+	}
+	return host + "-" + rand.Text()[:8]
 }
 
 func (l *loader) required(name string) string {

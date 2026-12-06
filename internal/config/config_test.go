@@ -39,8 +39,8 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Namespace != "default" || c.LeaseName != "linode-lke-vlan-controller-leader" {
 		t.Errorf("string defaults wrong: %q %q", c.Namespace, c.LeaseName)
 	}
-	if !strings.HasPrefix(c.PodName, "local-dev-") {
-		t.Errorf("pod name default = %q", c.PodName)
+	if c.PodName == "" {
+		t.Error("pod name default is empty")
 	}
 	want := map[string]time.Duration{
 		"lease": 30 * time.Second, "renew": 10 * time.Second, "poll": time.Minute,
@@ -214,6 +214,32 @@ func TestLeaseMustBeThreeTimesRenew(t *testing.T) {
 	ok := map[string]string{"LEASE_DURATION_SECONDS": "30", "RENEW_INTERVAL_SECONDS": "10"}
 	if _, err := Load(env(base(ok))); err != nil {
 		t.Errorf("30s lease with 10s renew (the defaults) must be accepted: %v", err)
+	}
+}
+
+func TestPodNameIsUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for range 20 {
+		c, err := Load(env(base(nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[c.PodName] {
+			t.Fatalf("default identity %q repeated: two local instances would both lead", c.PodName)
+		}
+		seen[c.PodName] = true
+	}
+}
+
+func TestPodNameRequiredInCluster(t *testing.T) {
+	in := base(map[string]string{"KUBERNETES_SERVICE_HOST": "10.0.0.1"})
+	if _, err := Load(env(in)); err == nil || !strings.Contains(err.Error(), "MY_POD_NAME") {
+		t.Errorf("err = %v, want MY_POD_NAME required", err)
+	}
+	in["MY_POD_NAME"] = "ctl-7d9f-abcde"
+	c, err := Load(env(in))
+	if err != nil || c.PodName != "ctl-7d9f-abcde" {
+		t.Errorf("got %q, %v", c.PodName, err)
 	}
 }
 
