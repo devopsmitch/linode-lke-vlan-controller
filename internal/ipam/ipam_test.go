@@ -81,3 +81,11 @@ func TestNext(t *testing.T) {
 		})
 	}
 }
+
+func TestNextRejectsBadPrefix(t *testing.T) {
+	for _, p := range []netip.Prefix{{}, netip.MustParsePrefix("fd00::/64")} {
+		if _, err := Next(p, nil); err == nil || errors.Is(err, ErrExhausted) {
+			t.Errorf("Next(%v) err = %v, want invalid prefix error", p, err)
+		}
+	}
+}

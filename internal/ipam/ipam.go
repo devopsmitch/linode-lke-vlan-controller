@@ -26,6 +26,9 @@ func Parse(s string) (netip.Prefix, error) {
 // Network and broadcast addresses are skipped, except in /31 and /32
 // where every address is a host.
 func Next(p netip.Prefix, used map[netip.Addr]struct{}) (netip.Addr, error) {
+	if !p.IsValid() || !p.Addr().Is4() {
+		return netip.Addr{}, fmt.Errorf("prefix %v is not an IPv4 CIDR", p)
+	}
 	first, last := p.Addr(), broadcast(p)
 	if p.Bits() < 31 {
 		first = first.Next()
