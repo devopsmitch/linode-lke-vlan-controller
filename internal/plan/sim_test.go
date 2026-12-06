@@ -62,7 +62,7 @@ func (w *world) observed(name string) Observed {
 			Unschedulable: n.unschedulable, CordonOwned: n.cordonOwned,
 			HostsController: w.hostsOn == name,
 		},
-		Linode:  Linode{Found: true, Status: n.linode, VLANIPAM: n.vlan, VLANIPUsable: n.vlan.IsValid(), ConfigBuildable: true},
+		Linode:  Linode{Found: true, Generation: GenerationLegacyConfig, Status: n.linode, VLANIPAM: n.vlan, VLANIPUsable: n.vlan.IsValid(), CanApply: true},
 		Cluster: Cluster{UsedIPs: map[netip.Addr]struct{}{}},
 	}
 	for _, other := range w.names {
@@ -121,7 +121,7 @@ func (w *world) steps(name string, a Action) []func() {
 				n.linode, n.kubeletUp, n.staleTicks = "shutting_down", false, w.stale
 			},
 		}
-	case UpdateConfig:
+	case ApplyVLAN:
 		return []func(){func() { n.vlan = netip.MustParsePrefix(a.IPAM) }}
 	case Boot:
 		return []func(){

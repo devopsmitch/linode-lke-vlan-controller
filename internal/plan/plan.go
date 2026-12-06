@@ -13,16 +13,16 @@ import (
 type Kind string
 
 const (
-	Skip         Kind = "skip"
-	Done         Kind = "done"
-	Wait         Kind = "wait"
-	Claim        Kind = "claim" // label and cordon; safe to repeat
-	Drain        Kind = "drain" // evict remaining pods
-	Shutdown     Kind = "shutdown"
-	UpdateConfig Kind = "update-config"
-	Boot         Kind = "boot"
-	Finalize     Kind = "finalize" // vlan-ip and completed labels, uncordon our cordon, clear annotations
-	HandOff      Kind = "hand-off" // release lease and delete own pod
+	Skip      Kind = "skip"
+	Done      Kind = "done"
+	Wait      Kind = "wait"
+	Claim     Kind = "claim" // label and cordon; safe to repeat
+	Drain     Kind = "drain" // evict remaining pods
+	Shutdown  Kind = "shutdown"
+	ApplyVLAN Kind = "apply-vlan"
+	Boot      Kind = "boot"
+	Finalize  Kind = "finalize" // vlan-ip and completed labels, uncordon our cordon, clear annotations
+	HandOff   Kind = "hand-off" // release lease and delete own pod
 )
 
 // Blocked reasons double as metric label values.
@@ -30,15 +30,16 @@ const (
 	BlockedClusterUnhealthy = "cluster_unhealthy"
 	BlockedCIDRExhausted    = "cidr_exhausted"
 	BlockedNoAlternateNode  = "no_alternate_node"
-	BlockedConfigInvalid    = "config_invalid"
+	BlockedCannotApply      = "cannot_apply"
 	BlockedBootIDUnknown    = "boot_id_unknown"
+	BlockedUnsupportedGen   = "unsupported_interface_generation"
 )
 
 type Action struct {
 	Kind    Kind
 	Reason  string
 	Blocked string // set on Wait when progress is stopped by a condition worth alerting on
-	IPAM    string // UpdateConfig: address with prefix length, e.g. 172.16.1.5/24
+	IPAM    string // ApplyVLAN: address with prefix length, e.g. 172.16.1.5/24
 
 	// StartDrain on Drain: record the drain start time. The timeout counts from here.
 	StartDrain bool
@@ -64,6 +65,10 @@ func Decide(o Observed, p Policy) Action {
 		return Action{Kind: Skip, Reason: "excluded"}
 	case !l.Found:
 		return Action{Kind: Skip, Reason: "no linode found"}
+	case l.Generation != GenerationLegacyConfig:
+		a := wait("unsupported interface generation %q", l.Generation)
+		a.Blocked = BlockedUnsupportedGen
+		return a
 	case l.Status != LinodeRunning && l.Status != LinodeOffline:
 		return wait("linode %s", l.Status)
 	case l.HasVLAN():
@@ -152,15 +157,15 @@ func updateConfig(o Observed, p Policy) Action {
 	if !ok {
 		return blocked
 	}
-	return Action{Kind: UpdateConfig, IPAM: addr}
+	return Action{Kind: ApplyVLAN, IPAM: addr}
 }
 
 // allocate picks the VLAN address for the node. When it can't, blocked
 // explains why and the node must not be shut down.
 func allocate(o Observed, p Policy) (addr string, blocked Action, ok bool) {
-	if !o.Linode.ConfigBuildable {
-		a := wait("cannot build linode config")
-		a.Blocked = BlockedConfigInvalid
+	if !o.Linode.CanApply {
+		a := wait("cannot apply VLAN")
+		a.Blocked = BlockedCannotApply
 		return "", a, false
 	}
 	ip, err := ipam.Next(p.CIDR, o.Cluster.UsedIPs)

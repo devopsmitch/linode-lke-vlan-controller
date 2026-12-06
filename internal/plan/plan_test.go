@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func healthy() Observed {
 	return Observed{
 		Now:     t0,
 		Node:    Node{Name: "n1", Ready: true, BootID: "boot-1"},
-		Linode:  Linode{Found: true, Status: LinodeRunning, ConfigBuildable: true},
+		Linode:  Linode{Found: true, Generation: GenerationLegacyConfig, Status: LinodeRunning, CanApply: true},
 		Cluster: Cluster{AlternateReadyNode: true},
 	}
 }
@@ -171,7 +172,7 @@ func TestDecide(t *testing.T) {
 			o.Node.Ready = false
 			o.Cluster.UsedIPs = ips("172.16.1.1", "172.16.1.2")
 			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.3/24"}},
+		}, Action{Kind: ApplyVLAN, IPAM: "172.16.1.3/24"}},
 		{"no vlan, offline, not claimed", func() Observed {
 			o := healthy()
 			o.Linode.Status = LinodeOffline
@@ -324,15 +325,15 @@ func TestDecideStuckStates(t *testing.T) {
 		}, exhausted, Action{Kind: Wait, Reason: "no free address in CIDR", Blocked: BlockedCIDRExhausted}},
 		{"claim refused when config cannot be built", func() Observed {
 			o := healthy()
-			o.Linode.ConfigBuildable = false
+			o.Linode.CanApply = false
 			return o
-		}, policy, Action{Kind: Wait, Reason: "cannot build linode config", Blocked: BlockedConfigInvalid}},
+		}, policy, Action{Kind: Wait, Reason: "cannot apply VLAN", Blocked: BlockedCannotApply}},
 		{"update refused when config cannot be built", func() Observed {
 			o := claimed()
 			o.Linode.Status = LinodeOffline
-			o.Linode.ConfigBuildable = false
+			o.Linode.CanApply = false
 			return o
-		}, policy, Action{Kind: Wait, Reason: "cannot build linode config", Blocked: BlockedConfigInvalid}},
+		}, policy, Action{Kind: Wait, Reason: "cannot apply VLAN", Blocked: BlockedCannotApply}},
 		{"update blocked when cidr exhausted", func() Observed {
 			o := claimed()
 			o.Linode.Status = LinodeOffline
@@ -447,7 +448,7 @@ func TestDecideReviewFindings(t *testing.T) {
 			o := claimed()
 			o.Linode.Status = LinodeOffline
 			return o
-		}, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24"}},
+		}, Action{Kind: ApplyVLAN, IPAM: "172.16.1.1/24"}},
 		{"boot records boot id from an older cycle's value", func() Observed {
 			o := withVLAN(claimed())
 			o.Linode.Status = LinodeOffline
@@ -536,7 +537,7 @@ func TestDecideConsoleEdits(t *testing.T) {
 			o.Linode.VLANIPUsable = false
 			o.Linode.Status = LinodeOffline
 			return o
-		}, policy, Action{Kind: UpdateConfig, IPAM: "172.16.1.1/24"}},
+		}, policy, Action{Kind: ApplyVLAN, IPAM: "172.16.1.1/24"}},
 		{"usable ip, claimed, offline: keep it and boot", func() Observed {
 			o := withVLAN(claimed())
 			o.Linode.Status = LinodeOffline
@@ -559,6 +560,38 @@ func TestDecideConsoleEdits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDecideUnsupportedGeneration(t *testing.T) {
+	want := func(gen Generation) Action {
+		return Action{Kind: Wait, Reason: fmt.Sprintf("unsupported interface generation %q", gen), Blocked: BlockedUnsupportedGen}
+	}
+	for _, gen := range []Generation{"linode", "", "something_new"} {
+		t.Run("unsupported "+string(gen), func(t *testing.T) {
+			for name, o := range map[string]Observed{
+				"unclaimed": healthy(),
+				"claimed":   claimed(),
+				"vlan":      withVLAN(healthy()),
+			} {
+				o.Linode.Generation = gen
+				if got := Decide(o, policy); got != want(gen) {
+					t.Errorf("%s: got %+v, want %+v", name, got, want(gen))
+				}
+			}
+		})
+	}
+	t.Run("excluded and missing nodes are still skipped", func(t *testing.T) {
+		o := healthy()
+		o.Node.Excluded, o.Linode.Generation = true, "linode"
+		if got := Decide(o, policy); got.Kind != Skip {
+			t.Errorf("excluded: got %+v", got)
+		}
+		o = healthy()
+		o.Linode = Linode{Generation: "linode"}
+		if got := Decide(o, policy); got.Kind != Skip {
+			t.Errorf("not found: got %+v", got)
+		}
+	})
 }
 
 func TestDecideInvalidCIDRIsNotReportedAsExhausted(t *testing.T) {

@@ -13,6 +13,10 @@ const (
 	StatusCompleted     = "completed"
 )
 
+type Generation string
+
+const GenerationLegacyConfig Generation = "legacy_config"
+
 type LinodeStatus string
 
 const (
@@ -62,9 +66,13 @@ type Linode struct {
 	// not excluded and not held by another node. Otherwise it is rewritten.
 	VLANIPUsable bool
 
-	// ConfigBuildable is true when the config with the VLAN added can be built
-	// from the current one. A node is never claimed while this is false.
-	ConfigBuildable bool
+	// Generation is the Linode's interface_generation. Only config profile
+	// interfaces are supported today. Leave empty if unknown.
+	Generation Generation
+
+	// CanApply is true when the VLAN can be added to the node's interfaces. A
+	// node is never claimed while this is false.
+	CanApply bool
 }
 
 func (l Linode) HasVLAN() bool { return l.VLANIPAM.IsValid() }
