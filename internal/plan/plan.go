@@ -42,6 +42,10 @@ type Action struct {
 	// StartDrain on Drain: record the drain start time. The timeout counts from here.
 	StartDrain bool
 
+	// RecordBootID on Shutdown: patch the node's current bootID into the
+	// annotation before calling the Linode API, and do not shut down if that fails.
+	RecordBootID bool
+
 	Warning string // non-empty: emit a warning event
 }
 
@@ -72,7 +76,7 @@ func decideAttached(o Observed) Action {
 		return wait("linode offline, not claimed by controller")
 	case !n.Ready:
 		return wait("node not ready")
-	case n.RecordedBootID != "" && (n.BootID == "" || n.BootID == n.RecordedBootID):
+	case n.InProgress() && n.RecordedBootID != "" && (n.BootID == "" || n.BootID == n.RecordedBootID):
 		// A stale Ready from before the reboot still reports the old boot ID.
 		return wait("node has not rebooted")
 	}
@@ -100,7 +104,7 @@ func decideDetached(o Observed, p Policy) Action {
 		a.Blocked = BlockedClusterUnhealthy
 		return a
 	}
-	if !n.Ready || n.BootID == "" {
+	if !n.Ready {
 		return wait("node not ready")
 	}
 	// Shutdown is the point of no return, so prove the node can finish first.
@@ -167,11 +171,13 @@ func decideShutdown(o Observed, p Policy) Action {
 		}
 	}
 
-	a := Action{Kind: Shutdown, Warning: warning}
 	if n.HostsController {
-		a.Kind = HandOff
+		return Action{Kind: HandOff, Warning: warning}
 	}
-	return a
+	if n.BootID == "" {
+		return wait("boot id unknown")
+	}
+	return Action{Kind: Shutdown, RecordBootID: true, Warning: warning}
 }
 
 func wait(format string, args ...any) Action {

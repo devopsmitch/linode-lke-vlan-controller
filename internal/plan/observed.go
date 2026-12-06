@@ -37,7 +37,7 @@ type Node struct {
 	VLANIP string // vlan-ip label
 
 	BootID         string // status.nodeInfo.bootID now
-	RecordedBootID string // annotation written at Claim, empty if never claimed
+	RecordedBootID string // annotation written just before Shutdown, empty if none
 	DrainStarted   time.Time
 
 	// EvictablePods excludes DaemonSet, mirror and finished pods. On the node

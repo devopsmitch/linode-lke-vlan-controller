@@ -38,8 +38,13 @@ func healthy() Observed {
 func claimed() Observed {
 	o := healthy()
 	o.Node.Status = StatusPendingBoot
-	o.Node.RecordedBootID = "boot-1"
 	o.Cluster.InProgress = []string{"n1"}
+	return o
+}
+
+// shutDown marks the node as shut down from boot-1, as recorded before Shutdown.
+func shutDown(o Observed) Observed {
+	o.Node.RecordedBootID = "boot-1"
 	return o
 }
 
@@ -97,7 +102,7 @@ func TestDecide(t *testing.T) {
 		{"vlan, running, ready, never claimed", func() Observed { return withVLAN(healthy()) },
 			Action{Kind: Finalize}},
 		{"vlan, running, ready, boot id changed", func() Observed {
-			o := withVLAN(claimed())
+			o := withVLAN(shutDown(claimed()))
 			o.Node.BootID = "boot-2"
 			return o
 		}, Action{Kind: Finalize}},
@@ -108,10 +113,10 @@ func TestDecide(t *testing.T) {
 		}, Action{Kind: Finalize}},
 
 		// Rule 3a: stale Ready right after boot
-		{"vlan, running, stale ready, same boot id", func() Observed { return withVLAN(claimed()) },
+		{"vlan, running, stale ready, same boot id", func() Observed { return withVLAN(shutDown(claimed())) },
 			Action{Kind: Wait, Reason: "node has not rebooted"}},
 		{"vlan, running, ready, boot id unreadable", func() Observed {
-			o := withVLAN(claimed())
+			o := withVLAN(shutDown(claimed()))
 			o.Node.BootID = ""
 			return o
 		}, Action{Kind: Wait, Reason: "node has not rebooted"}},
@@ -163,13 +168,13 @@ func TestDecide(t *testing.T) {
 			o.Node.EvictablePods = 3
 			return o
 		}, Action{Kind: Drain, Reason: "3 pods left"}},
-		{"claimed, no pods: shutdown", func() Observed { return claimed() },
-			Action{Kind: Shutdown}},
+		{"claimed, no pods: shutdown records boot id", func() Observed { return claimed() },
+			Action{Kind: Shutdown, RecordBootID: true}},
 		{"claimed, pods left, drain timed out: shutdown with warning", func() Observed {
 			o := drainStarted(claimed(), 2*time.Minute)
 			o.Node.EvictablePods = 2
 			return o
-		}, Action{Kind: Shutdown, Warning: "drain timed out with 2 pods left"}},
+		}, Action{Kind: Shutdown, RecordBootID: true, Warning: "drain timed out with 2 pods left"}},
 		{"claimed, pods left, just inside timeout: drain", func() Observed {
 			o := drainStarted(claimed(), 2*time.Minute-time.Second)
 			o.Node.EvictablePods = 2
@@ -240,8 +245,8 @@ func TestDecide(t *testing.T) {
 		{"claim", func() Observed { return healthy() }, Action{Kind: Claim}},
 		{"unclaimed node not ready: wait", func() Observed { o := healthy(); o.Node.Ready = false; return o },
 			Action{Kind: Wait, Reason: "node not ready"}},
-		{"unclaimed node without boot id: wait", func() Observed { o := healthy(); o.Node.BootID = ""; return o },
-			Action{Kind: Wait, Reason: "node not ready"}},
+		{"unclaimed node without boot id can still be claimed", func() Observed { o := healthy(); o.Node.BootID = ""; return o },
+			Action{Kind: Claim}},
 		{"completed label but vlan gone: claim again", func() Observed {
 			o := healthy()
 			o.Node.Status, o.Node.VLANIP = StatusCompleted, "172.16.1.5_24"
@@ -276,7 +281,7 @@ func TestDecidePolicy(t *testing.T) {
 		o.Node.EvictablePods = 3
 		p := policy
 		p.DrainEnabled = false
-		if got := Decide(o, p); got != (Action{Kind: Shutdown}) {
+		if got := Decide(o, p); got != (Action{Kind: Shutdown, RecordBootID: true}) {
 			t.Errorf("got %+v, want shutdown", got)
 		}
 	})
@@ -322,13 +327,13 @@ func TestDecideStuckStates(t *testing.T) {
 			o.Node.Ready = false
 			o.Node.EvictablePods = 4
 			return o
-		}, policy, Action{Kind: Shutdown}},
+		}, policy, Action{Kind: Shutdown, RecordBootID: true}},
 		{"not ready claimed node shuts down even if others unhealthy", func() Observed {
 			o := claimed()
 			o.Node.Ready = false
 			o.Cluster.Unhealthy = []string{"n2"}
 			return o
-		}, policy, Action{Kind: Shutdown}},
+		}, policy, Action{Kind: Shutdown, RecordBootID: true}},
 
 		{"shutdown waits while another node is down", func() Observed {
 			o := claimed()
@@ -356,7 +361,22 @@ func TestDecideStuckStates(t *testing.T) {
 			o := drainStarted(claimed(), 10*time.Minute)
 			o.Node.EvictablePods = 1
 			return o
-		}, policy, Action{Kind: Shutdown, Warning: "drain timed out with 1 pods left"}},
+		}, policy, Action{Kind: Shutdown, RecordBootID: true, Warning: "drain timed out with 1 pods left"}},
+		{"shutdown refused when boot id unknown", func() Observed {
+			o := claimed()
+			o.Node.BootID = ""
+			return o
+		}, policy, Action{Kind: Wait, Reason: "boot id unknown"}},
+		{"stale recorded boot id on an unclaimed node does not block finalize", func() Observed {
+			o := withVLAN(healthy())
+			o.Node.RecordedBootID = "boot-1"
+			return o
+		}, policy, Action{Kind: Finalize}},
+		{"unrelated reboot between claim and shutdown cannot finalize early", func() Observed {
+			o := withVLAN(shutDown(claimed()))
+			o.Node.BootID = "boot-1"
+			return o
+		}, policy, Action{Kind: Wait, Reason: "node has not rebooted"}},
 		{"hand off after drain timeout still warns", func() Observed {
 			o := drainStarted(claimed(), 10*time.Minute)
 			o.Node.HostsController = true
