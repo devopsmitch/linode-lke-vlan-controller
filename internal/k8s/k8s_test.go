@@ -469,3 +469,28 @@ func TestConnectWithoutAnyConfig(t *testing.T) {
 		t.Error("expected an error with no kubeconfig and no cluster")
 	}
 }
+
+func TestDeleteOwnPod(t *testing.T) {
+	c, cs := newClient(pod("kube-system", "controller-0", "n1"), pod("kube-system", "other", "n1"))
+	if err := c.DeleteOwnPod(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "controller-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("own pod still exists: %v", err)
+	}
+	if _, err := cs.CoreV1().Pods("kube-system").Get(ctx, "other", metav1.GetOptions{}); err != nil {
+		t.Errorf("deleted the wrong pod: %v", err)
+	}
+	if err := c.DeleteOwnPod(ctx); err != nil {
+		t.Errorf("already gone must not be an error: %v", err)
+	}
+	if New(cs, Options{}).DeleteOwnPod(ctx) == nil {
+		t.Error("expected an error without a pod name")
+	}
+	cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewInternalError(errors.New("boom"))
+	})
+	if c.DeleteOwnPod(ctx) == nil {
+		t.Error("API failure not returned")
+	}
+}

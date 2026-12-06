@@ -143,3 +143,16 @@ func (c *Client) evictable(p *corev1.Pod) bool {
 	}
 	return true
 }
+
+// DeleteOwnPod deletes this controller's pod so its Deployment reschedules it
+// elsewhere. It is the last step of a hand-off.
+func (c *Client) DeleteOwnPod(ctx context.Context) error {
+	if c.opts.PodNamespace == "" || c.opts.PodName == "" {
+		return errors.New("own pod namespace and name are not set")
+	}
+	err := c.cs.CoreV1().Pods(c.opts.PodNamespace).Delete(ctx, c.opts.PodName, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete own pod %s/%s: %w", c.opts.PodNamespace, c.opts.PodName, err)
+	}
+	return nil
+}
