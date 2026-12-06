@@ -1,0 +1,276 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/devopsmitch/linode-lke-vlan-controller/internal/act"
+	"github.com/devopsmitch/linode-lke-vlan-controller/internal/observe"
+	"github.com/devopsmitch/linode-lke-vlan-controller/internal/plan"
+)
+
+var (
+	ctx   = context.Background()
+	t0    = time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	boom  = errors.New("boom")
+	quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+)
+
+// fakeActor records what it was asked to do and can fail or hand off per node.
+type fakeActor struct {
+	mu    sync.Mutex
+	done  []string // "node action"
+	pass  [][]observe.Target
+	fail  map[string]error
+	block chan struct{} // if set, Do waits on it
+}
+
+func (f *fakeActor) Do(ctx context.Context, t observe.Target, a plan.Action, pass []observe.Target) error {
+	if f.block != nil {
+		<-f.block
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.done = append(f.done, t.Observed.Node.Name+" "+string(a.Kind))
+	f.pass = append(f.pass, pass)
+	return f.fail[t.Observed.Node.Name]
+}
+
+func (f *fakeActor) calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.done)
+}
+
+// target builds a node whose decision is known: excluded gives Skip, a missing
+// Linode gives Skip, otherwise the Linode status picks the action.
+func target(name string, mods ...func(*observe.Target)) observe.Target {
+	t := observe.Target{LinodeID: 1, ConfigID: 10}
+	t.Observed.Node = plan.Node{Name: name, Ready: true, BootID: "b"}
+	t.Observed.Linode = plan.Linode{Found: true, Generation: plan.GenerationLegacyConfig, Status: plan.LinodeRunning, CanApply: true}
+	t.Observed.Cluster = plan.Cluster{AlternateReadyNode: true}
+	for _, m := range mods {
+		m(&t)
+	}
+	return t
+}
+
+func excluded(t *observe.Target) { t.Observed.Node.Excluded = true }
+func waiting(t *observe.Target)  { t.Observed.Linode.Status = "booting" }
+
+func observed(targets ...observe.Target) Observer {
+	return func(context.Context, time.Time) (*observe.Pass, error) {
+		return &observe.Pass{Targets: targets}, nil
+	}
+}
+
+func loop(obs Observer, a Actor) *Loop {
+	return &Loop{Observe: obs, Act: a, Policy: plan.Policy{CIDR: mustCIDR()}, Interval: 20 * time.Millisecond,
+		Logger: quiet, Now: func() time.Time { return t0 }}
+}
+
+func TestPassActsOnEveryNodeInOrderFromOneView(t *testing.T) {
+	a := &fakeActor{}
+	targets := []observe.Target{target("n1", excluded), target("n2", waiting), target("n3")}
+	observes := 0
+	l := loop(func(context.Context, time.Time) (*observe.Pass, error) {
+		observes++
+		return &observe.Pass{Targets: targets}, nil
+	}, a)
+
+	if err := l.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"n1 skip", "n2 wait", "n3 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want %q", a.calls(), want)
+	}
+	if observes != 1 {
+		t.Errorf("observed %d times in one pass, want 1", observes)
+	}
+	for i, p := range a.pass {
+		if len(p) != 3 {
+			t.Errorf("call %d got a pass of %d targets, want all 3", i, len(p))
+		}
+	}
+}
+
+func TestOneFailingNodeDoesNotStopTheOthers(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n1": boom, "n3": fmt.Errorf("n3: %w", boom)}}
+	l := loop(observed(target("n1"), target("n2"), target("n3")), a)
+	err := l.Pass(ctx)
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "n3") {
+		t.Errorf("err = %v, want both failures", err)
+	}
+	if len(a.calls()) != 3 {
+		t.Errorf("acted on %q, want all three nodes", a.calls())
+	}
+}
+
+func TestObserveFailureActsOnNothing(t *testing.T) {
+	a := &fakeActor{}
+	l := loop(func(context.Context, time.Time) (*observe.Pass, error) { return nil, boom }, a)
+	if err := l.Pass(ctx); !errors.Is(err, boom) {
+		t.Errorf("err = %v", err)
+	}
+	if len(a.calls()) != 0 {
+		t.Errorf("acted on %q from a failed observe", a.calls())
+	}
+}
+
+func TestHandOffStopsThePassAtOnce(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n2": act.ErrHandOff}}
+	l := loop(observed(target("n1"), target("n2"), target("n3")), a)
+	if err := l.Pass(ctx); !errors.Is(err, act.ErrHandOff) {
+		t.Fatalf("err = %v, want ErrHandOff", err)
+	}
+	if want := []string{"n1 claim", "n2 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want nothing after the hand-off", a.calls())
+	}
+	if err := l.Run(ctx); !errors.Is(err, act.ErrHandOff) {
+		t.Errorf("Run = %v, want ErrHandOff", err)
+	}
+}
+
+func TestCancelledPassStopsBetweenNodes(t *testing.T) {
+	a := &fakeActor{}
+	cctx, cancel := context.WithCancel(ctx)
+	targets := []observe.Target{target("n1"), target("n2")}
+	l := loop(observed(targets...), a)
+	l.Act = actorFunc(func(c context.Context, tg observe.Target, ac plan.Action, p []observe.Target) error {
+		cancel() // the lease is lost while acting on n1
+		return a.Do(c, tg, ac, p)
+	})
+	if err := l.Pass(cctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want context.Canceled", err)
+	}
+	if want := []string{"n1 claim"}; !slices.Equal(a.calls(), want) {
+		t.Errorf("acted %q, want only n1", a.calls())
+	}
+}
+
+type actorFunc func(context.Context, observe.Target, plan.Action, []observe.Target) error
+
+func (f actorFunc) Do(c context.Context, t observe.Target, a plan.Action, p []observe.Target) error {
+	return f(c, t, a, p)
+}
+
+func TestRunRetriesAfterFailureAndStopsOnCancel(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	a := &fakeActor{}
+	l := loop(func(context.Context, time.Time) (*observe.Pass, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if n++; n <= 2 {
+			return nil, boom
+		}
+		return &observe.Pass{Targets: []observe.Target{target("n1")}}, nil
+	}, a)
+	cctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- l.Run(cctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(a.calls()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(a.calls()) == 0 {
+		t.Fatal("no pass succeeded after two failed ones")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Run = %v, want nil on cancel", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not stop on cancel")
+	}
+}
+
+func TestPassRecordsHealthOnlyWhenComplete(t *testing.T) {
+	h := &Health{MaxAge: time.Minute, Now: func() time.Time { return t0 }}
+	h.leading.Store(true)
+	l := loop(observed(target("n1")), &fakeActor{})
+	l.Health = h
+
+	l.Observe = func(context.Context, time.Time) (*observe.Pass, error) { return nil, boom }
+	l.Pass(ctx)
+	if h.last.Load() != nil {
+		t.Error("a failed observe counted as a completed pass")
+	}
+	l.Observe = observed(target("n1"))
+	l.Act = &fakeActor{fail: map[string]error{"n1": boom}}
+	l.Pass(ctx)
+	if h.last.Load() == nil {
+		t.Error("a pass that observed and decided did not count, though one action failed")
+	}
+}
+
+func get(h http.Handler) (int, string) {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	return rec.Code, rec.Body.String()
+}
+
+func TestHealth(t *testing.T) {
+	now := t0
+	h := &Health{MaxAge: time.Minute, Now: func() time.Time { return now }}
+
+	if code, body := get(h); code != 200 || !strings.Contains(body, "standby") {
+		t.Errorf("standby: %d %q", code, body)
+	}
+	h.Leading(true)
+	if code, _ := get(h); code != 200 {
+		t.Errorf("new leader before its first pass: %d, want 200 (it gets MaxAge to finish one)", code)
+	}
+	now = t0.Add(61 * time.Second)
+	if code, _ := get(h); code != 503 {
+		t.Errorf("leader with no pass for 61s: %d, want 503", code)
+	}
+	h.passed(now)
+	if code, body := get(h); code != 200 || !strings.Contains(body, "leading") {
+		t.Errorf("after a pass: %d %q", code, body)
+	}
+	now = now.Add(time.Minute)
+	if code, _ := get(h); code != 200 {
+		t.Errorf("exactly MaxAge since the pass: %d, want 200", code)
+	}
+	now = now.Add(time.Second)
+	if code, _ := get(h); code != 503 {
+		t.Errorf("past MaxAge: %d, want 503", code)
+	}
+	h.Leading(false)
+	if code, _ := get(h); code != 200 {
+		t.Errorf("back to standby: %d, want 200", code)
+	}
+	h.Leading(true)
+	if code, _ := get(h); code != 200 {
+		t.Errorf("new term: %d, want 200, the clock restarts", code)
+	}
+}
+
+func TestHealthDefaultClock(t *testing.T) {
+	h := &Health{MaxAge: time.Minute}
+	h.Leading(true)
+	if code, _ := get(h); code != 200 {
+		t.Errorf("%d", code)
+	}
+	l := &Loop{Observe: observed(), Act: &fakeActor{}, Health: h}
+	if err := l.Pass(ctx); err != nil || h.last.Load() == nil {
+		t.Errorf("default clock and logger: %v", err)
+	}
+}
+
+func mustCIDR() netip.Prefix { return netip.MustParsePrefix("172.16.1.0/24") }
