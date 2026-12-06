@@ -61,6 +61,20 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestFromEnv(t *testing.T) {
+	for k, v := range base(map[string]string{"VLAN_NAME": "from-env"}) {
+		t.Setenv(k, v)
+	}
+	c, err := FromEnv()
+	if err != nil || c.VLANName != "from-env" {
+		t.Fatalf("got %+v, %v", c, err)
+	}
+	t.Setenv("VLAN_NAME", "")
+	if _, err := FromEnv(); err == nil {
+		t.Error("expected an error for the missing VLAN_NAME")
+	}
+}
+
 func TestLoadOverrides(t *testing.T) {
 	c, err := Load(env(base(map[string]string{
 		"MY_NAMESPACE":                "ns",
@@ -149,6 +163,22 @@ func TestExcludedIPs(t *testing.T) {
 	}
 }
 
+func TestExcludedIPsMustBeIPv4(t *testing.T) {
+	c, err := Load(env(base(map[string]string{"EXCLUDED_IPS": "::ffff:172.16.1.1"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mapped form must equal the plain address, or it would not exclude anything.
+	if want := netip.MustParseAddr("172.16.1.1"); len(c.ExcludedIPs) != 1 || c.ExcludedIPs[0] != want {
+		t.Errorf("got %v, want [%v]", c.ExcludedIPs, want)
+	}
+	for _, in := range []string{"fd00::5", "172.16.1.1 fe80::1%eth0"} {
+		if _, err := Load(env(base(map[string]string{"EXCLUDED_IPS": in}))); err == nil || !strings.Contains(err.Error(), "EXCLUDED_IPS") {
+			t.Errorf("%q: err = %v, want an EXCLUDED_IPS error", in, err)
+		}
+	}
+}
+
 func TestLoadErrors(t *testing.T) {
 	tests := []struct {
 		name string
@@ -176,6 +206,13 @@ func TestLoadErrors(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestLoadOneErrorPerProblem(t *testing.T) {
+	_, err := Load(env(base(map[string]string{"LEASE_DURATION_SECONDS": "abc"})))
+	if err == nil || strings.Contains(err.Error(), "must be less") {
+		t.Errorf("err = %v, want only the LEASE_DURATION_SECONDS error", err)
 	}
 }
 

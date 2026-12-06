@@ -92,7 +92,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		c.VLANCIDR = p
 	}
 
-	if c.RenewInterval >= c.LeaseDuration {
+	if c.RenewInterval > 0 && c.LeaseDuration > 0 && c.RenewInterval >= c.LeaseDuration {
 		l.errs = append(l.errs, errors.New("RENEW_INTERVAL_SECONDS must be less than LEASE_DURATION_SECONDS"))
 	}
 
@@ -171,15 +171,18 @@ func (l *loader) selector(name string) map[string]string {
 	return out
 }
 
-// addrs parses IPs separated by commas or whitespace.
+// addrs parses IPv4 addresses separated by commas or whitespace.
 func (l *loader) addrs(name string) []netip.Addr {
 	var out []netip.Addr
 	for _, s := range strings.FieldsFunc(l.str(name, ""), func(r rune) bool {
 		return r == ',' || r == ' ' || r == '\t' || r == '\n'
 	}) {
 		a, err := netip.ParseAddr(s)
-		if err != nil {
-			l.fail(name, "invalid IP %q", s)
+		if err == nil {
+			a = a.Unmap()
+		}
+		if err != nil || !a.Is4() {
+			l.fail(name, "%q is not an IPv4 address", s)
 			continue
 		}
 		out = append(out, a)
