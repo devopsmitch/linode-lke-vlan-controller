@@ -54,6 +54,10 @@ type Linode struct {
 	Found    bool
 	Status   LinodeStatus
 	VLANIPAM netip.Prefix // set only when the config has our VLAN with an ipam_address
+
+	// ConfigBuildable is true when the config with the VLAN added can be built
+	// from the current one. A node is never claimed while this is false.
+	ConfigBuildable bool
 }
 
 func (l Linode) HasVLAN() bool { return l.VLANIPAM.IsValid() }

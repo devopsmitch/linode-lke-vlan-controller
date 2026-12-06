@@ -29,18 +29,22 @@ func healthy() Observed {
 	return Observed{
 		Now:     t0,
 		Node:    Node{Name: "n1", Ready: true, BootID: "boot-1"},
-		Linode:  Linode{Found: true, Status: LinodeRunning},
+		Linode:  Linode{Found: true, Status: LinodeRunning, ConfigBuildable: true},
 		Cluster: Cluster{AlternateReadyNode: true},
 	}
 }
 
-// claimed is n1 after Claim: in progress, drain started, no VLAN yet.
+// claimed is n1 after Claim: in progress, no drain started, no VLAN yet.
 func claimed() Observed {
 	o := healthy()
 	o.Node.Status = StatusPendingBoot
 	o.Node.RecordedBootID = "boot-1"
-	o.Node.DrainStarted = t0.Add(-30 * time.Second)
 	o.Cluster.InProgress = []string{"n1"}
+	return o
+}
+
+func drainStarted(o Observed, ago time.Duration) Observed {
+	o.Node.DrainStarted = t0.Add(-ago)
 	return o
 }
 
@@ -152,30 +156,25 @@ func TestDecide(t *testing.T) {
 		}, Action{Kind: Wait, Reason: "linode offline, not claimed by controller"}},
 
 		// Rule 8
-		{"claimed, pods left: drain", func() Observed { o := claimed(); o.Node.EvictablePods = 3; return o },
-			Action{Kind: Drain, Reason: "3 pods left"}},
+		{"claimed, pods left, drain not started: drain and record start", func() Observed { o := claimed(); o.Node.EvictablePods = 3; return o },
+			Action{Kind: Drain, Reason: "3 pods left", StartDrain: true}},
+		{"claimed, pods left, drain started: drain", func() Observed {
+			o := drainStarted(claimed(), 30*time.Second)
+			o.Node.EvictablePods = 3
+			return o
+		}, Action{Kind: Drain, Reason: "3 pods left"}},
 		{"claimed, no pods: shutdown", func() Observed { return claimed() },
 			Action{Kind: Shutdown}},
 		{"claimed, pods left, drain timed out: shutdown with warning", func() Observed {
-			o := claimed()
+			o := drainStarted(claimed(), 2*time.Minute)
 			o.Node.EvictablePods = 2
-			o.Node.DrainStarted = t0.Add(-2 * time.Minute)
 			return o
 		}, Action{Kind: Shutdown, Warning: "drain timed out with 2 pods left"}},
 		{"claimed, pods left, just inside timeout: drain", func() Observed {
-			o := claimed()
+			o := drainStarted(claimed(), 2*time.Minute-time.Second)
 			o.Node.EvictablePods = 2
-			o.Node.DrainStarted = t0.Add(-2*time.Minute + time.Second)
 			return o
 		}, Action{Kind: Drain, Reason: "2 pods left"}},
-		{"claimed, pods left, drain start missing: drain", func() Observed {
-			o := claimed()
-			o.Node.EvictablePods = 2
-			o.Node.DrainStarted = time.Time{}
-			return o
-		}, Action{Kind: Drain, Reason: "2 pods left"}},
-		{"claimed, not ready: wait", func() Observed { o := claimed(); o.Node.Ready = false; return o },
-			Action{Kind: Wait, Reason: "node not ready"}},
 
 		// Rule 9
 		{"another node in progress", func() Observed {
@@ -223,7 +222,7 @@ func TestDecide(t *testing.T) {
 			o.Node.HostsController = true
 			o.Node.EvictablePods = 1
 			return o
-		}, Action{Kind: Drain, Reason: "1 pods left"}},
+		}, Action{Kind: Drain, Reason: "1 pods left", StartDrain: true}},
 		{"hosts controller, no alternate, unclaimed", func() Observed {
 			o := healthy()
 			o.Node.HostsController = true
@@ -281,6 +280,97 @@ func TestDecidePolicy(t *testing.T) {
 			t.Errorf("got %+v, want shutdown", got)
 		}
 	})
+}
+
+// Cases where a node must not get stuck cordoned or offline.
+func TestDecideStuckStates(t *testing.T) {
+	exhausted := policy
+	exhausted.CIDR = netip.MustParsePrefix("10.0.0.0/30")
+	full := ips("10.0.0.1", "10.0.0.2")
+
+	tests := []struct {
+		name string
+		obs  func() Observed
+		pol  Policy
+		want Action
+	}{
+		{"claim refused when cidr exhausted", func() Observed {
+			o := healthy()
+			o.Cluster.UsedIPs = full
+			return o
+		}, exhausted, Action{Kind: Wait, Reason: "no free address in CIDR", Blocked: BlockedCIDRExhausted}},
+		{"claim refused when config cannot be built", func() Observed {
+			o := healthy()
+			o.Linode.ConfigBuildable = false
+			return o
+		}, policy, Action{Kind: Wait, Reason: "cannot build linode config", Blocked: BlockedConfigInvalid}},
+		{"update refused when config cannot be built", func() Observed {
+			o := claimed()
+			o.Linode.Status = LinodeOffline
+			o.Linode.ConfigBuildable = false
+			return o
+		}, policy, Action{Kind: Wait, Reason: "cannot build linode config", Blocked: BlockedConfigInvalid}},
+		{"update blocked when cidr exhausted", func() Observed {
+			o := claimed()
+			o.Linode.Status = LinodeOffline
+			o.Cluster.UsedIPs = full
+			return o
+		}, exhausted, Action{Kind: Wait, Reason: "no free address in CIDR", Blocked: BlockedCIDRExhausted}},
+
+		{"not ready claimed node shuts down without draining", func() Observed {
+			o := claimed()
+			o.Node.Ready = false
+			o.Node.EvictablePods = 4
+			return o
+		}, policy, Action{Kind: Shutdown}},
+		{"not ready claimed node shuts down even if others unhealthy", func() Observed {
+			o := claimed()
+			o.Node.Ready = false
+			o.Cluster.Unhealthy = []string{"n2"}
+			return o
+		}, policy, Action{Kind: Shutdown}},
+
+		{"shutdown waits while another node is down", func() Observed {
+			o := claimed()
+			o.Cluster.Unhealthy = []string{"n2"}
+			return o
+		}, policy, Action{Kind: Wait, Reason: "unhealthy nodes: n2", Blocked: BlockedClusterUnhealthy}},
+		{"drain waits while another node is down", func() Observed {
+			o := claimed()
+			o.Node.EvictablePods = 3
+			o.Cluster.Unhealthy = []string{"n2"}
+			return o
+		}, policy, Action{Kind: Wait, Reason: "unhealthy nodes: n2", Blocked: BlockedClusterUnhealthy}},
+		{"waiting on others does not consume the drain timeout", func() Observed {
+			o := claimed()
+			o.Node.EvictablePods = 3
+			return o
+		}, policy, Action{Kind: Drain, Reason: "3 pods left", StartDrain: true}},
+		{"hand off waits while another node is down", func() Observed {
+			o := claimed()
+			o.Node.HostsController = true
+			o.Cluster.Unhealthy = []string{"n2"}
+			return o
+		}, policy, Action{Kind: Wait, Reason: "unhealthy nodes: n2", Blocked: BlockedClusterUnhealthy}},
+		{"pdb-blocked drain ends at timeout and warns", func() Observed {
+			o := drainStarted(claimed(), 10*time.Minute)
+			o.Node.EvictablePods = 1
+			return o
+		}, policy, Action{Kind: Shutdown, Warning: "drain timed out with 1 pods left"}},
+		{"hand off after drain timeout still warns", func() Observed {
+			o := drainStarted(claimed(), 10*time.Minute)
+			o.Node.HostsController = true
+			o.Node.EvictablePods = 1
+			return o
+		}, policy, Action{Kind: HandOff, Warning: "drain timed out with 1 pods left"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Decide(tt.obs(), tt.pol); got != tt.want {
+				t.Errorf("got %+v\nwant %+v", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestDecideInvalidCIDRIsNotReportedAsExhausted(t *testing.T) {

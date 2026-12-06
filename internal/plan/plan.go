@@ -30,6 +30,7 @@ const (
 	BlockedClusterUnhealthy = "cluster_unhealthy"
 	BlockedCIDRExhausted    = "cidr_exhausted"
 	BlockedNoAlternateNode  = "no_alternate_node"
+	BlockedConfigInvalid    = "config_invalid"
 )
 
 type Action struct {
@@ -37,6 +38,9 @@ type Action struct {
 	Reason  string
 	Blocked string // set on Wait when progress is stopped by a condition worth alerting on
 	IPAM    string // UpdateConfig: address with prefix length, e.g. 172.16.1.5/24
+
+	// StartDrain on Drain: record the drain start time. The timeout counts from here.
+	StartDrain bool
 
 	Warning string // non-empty: emit a warning event
 }
@@ -99,6 +103,10 @@ func decideDetached(o Observed, p Policy) Action {
 	if !n.Ready || n.BootID == "" {
 		return wait("node not ready")
 	}
+	// Shutdown is the point of no return, so prove the node can finish first.
+	if _, blocked, ok := allocate(o, p); !ok {
+		return blocked
+	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
 	}
@@ -106,38 +114,62 @@ func decideDetached(o Observed, p Policy) Action {
 }
 
 func updateConfig(o Observed, p Policy) Action {
+	addr, blocked, ok := allocate(o, p)
+	if !ok {
+		return blocked
+	}
+	return Action{Kind: UpdateConfig, IPAM: addr}
+}
+
+// allocate picks the VLAN address for the node. When it can't, blocked
+// explains why and the node must not be shut down.
+func allocate(o Observed, p Policy) (addr string, blocked Action, ok bool) {
+	if !o.Linode.ConfigBuildable {
+		a := wait("cannot build linode config")
+		a.Blocked = BlockedConfigInvalid
+		return "", a, false
+	}
 	ip, err := ipam.Next(p.CIDR, o.Cluster.UsedIPs)
 	if err != nil {
 		a := wait("%v", err)
 		if errors.Is(err, ipam.ErrExhausted) {
 			a.Blocked = BlockedCIDRExhausted
 		}
-		return a
+		return "", a, false
 	}
-	return Action{Kind: UpdateConfig, IPAM: fmt.Sprintf("%s/%d", ip, p.CIDR.Bits())}
+	return fmt.Sprintf("%s/%d", ip, p.CIDR.Bits()), Action{}, true
 }
 
 // decideShutdown handles a claimed node whose Linode is running and has no VLAN.
 func decideShutdown(o Observed, p Policy) Action {
 	n, c := o.Node, o.Cluster
-	if !n.Ready {
-		return wait("node not ready")
-	}
 	if n.HostsController && !c.AlternateReadyNode {
 		return blockedNoAlternate()
 	}
 
-	draining := p.DrainEnabled && n.EvictablePods > 0
-	timedOut := draining && !n.DrainStarted.IsZero() && o.Now.Sub(n.DrainStarted) >= p.DrainTimeout
-	if draining && !timedOut {
-		return Action{Kind: Drain, Reason: fmt.Sprintf("%d pods left", n.EvictablePods)}
+	var warning string
+	// A NotReady node has nothing left to drain and removing it costs no capacity.
+	if n.Ready {
+		if bad := others(c.Unhealthy, n.Name); len(bad) > 0 {
+			a := wait("unhealthy nodes: %s", strings.Join(bad, ", "))
+			a.Blocked = BlockedClusterUnhealthy
+			return a
+		}
+		if p.DrainEnabled && n.EvictablePods > 0 {
+			reason := fmt.Sprintf("%d pods left", n.EvictablePods)
+			switch {
+			case n.DrainStarted.IsZero():
+				return Action{Kind: Drain, Reason: reason, StartDrain: true}
+			case o.Now.Sub(n.DrainStarted) < p.DrainTimeout:
+				return Action{Kind: Drain, Reason: reason}
+			}
+			warning = "drain timed out with " + reason
+		}
 	}
-	a := Action{Kind: Shutdown}
+
+	a := Action{Kind: Shutdown, Warning: warning}
 	if n.HostsController {
 		a.Kind = HandOff
-	}
-	if timedOut {
-		a.Warning = fmt.Sprintf("drain timed out with %d pods left", n.EvictablePods)
 	}
 	return a
 }
