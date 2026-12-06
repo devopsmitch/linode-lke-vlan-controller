@@ -16,11 +16,11 @@ const (
 	Skip      Kind = "skip"
 	Done      Kind = "done"
 	Wait      Kind = "wait"
-	Claim     Kind = "claim" // label and cordon; safe to repeat
+	Claim     Kind = "claim" // status label, cordon, record config profile ID, clear bootID and drain-start annotations; safe to repeat
 	Drain     Kind = "drain" // evict remaining pods
 	Shutdown  Kind = "shutdown"
 	ApplyVLAN Kind = "apply-vlan"
-	Boot      Kind = "boot"
+	Boot      Kind = "boot"     // always by the recorded config profile ID
 	Finalize  Kind = "finalize" // vlan-ip and completed labels, uncordon our cordon, clear annotations
 	HandOff   Kind = "hand-off" // release lease and delete own pod
 )

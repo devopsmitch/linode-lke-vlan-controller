@@ -70,8 +70,11 @@ type Linode struct {
 	// interfaces are supported today. Leave empty if unknown.
 	Generation Generation
 
-	// CanApply is true when the VLAN can be added to the node's interfaces. A
-	// node is never claimed while this is false.
+	// CanApply is true when the VLAN can be added to the node's interfaces and
+	// one config profile can be identified (linode.SelectConfig). A node is
+	// never claimed while this is false. Claim records the chosen profile ID
+	// while the Linode is still running, because `active` may not survive a
+	// shutdown.
 	CanApply bool
 }
 

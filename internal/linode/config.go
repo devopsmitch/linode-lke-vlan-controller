@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"github.com/linode/linodego/v3"
 )
@@ -12,16 +13,40 @@ import (
 // maxInterfaces is the API limit on a config profile's interfaces.
 const maxInterfaces = 3
 
-// SelectConfig returns the node's only config profile. With none or several it
-// is unclear which one a boot uses, so it refuses.
-func SelectConfig(cfgs []linodego.InstanceConfig) (linodego.InstanceConfig, error) {
+// SelectConfig picks the config profile to edit and boot, never by guessing.
+// In order:
+//  1. recorded, the ID this controller chose earlier, if it is non-zero
+//  2. the only profile
+//  3. the one profile with an active interface, which is the last booted
+//
+// Anything else is an error. The caller must boot the returned profile by ID,
+// so the edit and the boot cannot land on different profiles.
+func SelectConfig(cfgs []linodego.InstanceConfig, recorded int) (linodego.InstanceConfig, error) {
+	if recorded != 0 {
+		for _, c := range cfgs {
+			if c.ID == recorded {
+				return c, nil
+			}
+		}
+		return linodego.InstanceConfig{}, fmt.Errorf("recorded config profile %d no longer exists", recorded)
+	}
 	switch len(cfgs) {
-	case 1:
-		return cfgs[0], nil
 	case 0:
 		return linodego.InstanceConfig{}, errors.New("linode has no config profile")
+	case 1:
+		return cfgs[0], nil
 	}
-	return linodego.InstanceConfig{}, fmt.Errorf("linode has %d config profiles, expected 1", len(cfgs))
+
+	var booted []linodego.InstanceConfig
+	for _, c := range cfgs {
+		if slices.ContainsFunc(c.Interfaces, func(i linodego.InstanceConfigInterface) bool { return i.Active }) {
+			booted = append(booted, c)
+		}
+	}
+	if len(booted) != 1 {
+		return linodego.InstanceConfig{}, fmt.Errorf("linode has %d config profiles and %d of them are active, cannot tell which one boots", len(cfgs), len(booted))
+	}
+	return booted[0], nil
 }
 
 // VLANAddress returns the address of the VLAN interface labelled vlan, or an

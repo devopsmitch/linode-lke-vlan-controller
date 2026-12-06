@@ -215,15 +215,56 @@ func TestBuildVLANConfigErrors(t *testing.T) {
 	}
 }
 
+func profile(id int, active bool) linodego.InstanceConfig {
+	c := config(public())
+	c.ID = id
+	c.Interfaces[0].Active = active
+	return c
+}
+
 func TestSelectConfig(t *testing.T) {
-	one := config(public())
-	if got, err := SelectConfig([]linodego.InstanceConfig{one}); err != nil || got.ID != 42 {
-		t.Errorf("one config: %v %v", got.ID, err)
+	tests := []struct {
+		name     string
+		cfgs     []linodego.InstanceConfig
+		recorded int
+		want     int // 0 means an error is expected
+	}{
+		{"only profile", []linodego.InstanceConfig{profile(1, false)}, 0, 1},
+		{"only profile, active", []linodego.InstanceConfig{profile(1, true)}, 0, 1},
+		{"recorded wins over active", []linodego.InstanceConfig{profile(1, true), profile(2, false)}, 2, 2},
+		{"recorded wins with one profile", []linodego.InstanceConfig{profile(1, false)}, 1, 1},
+		{"recorded wins when none active", []linodego.InstanceConfig{profile(1, false), profile(2, false)}, 2, 2},
+		{"several, one active", []linodego.InstanceConfig{profile(1, false), profile(2, true)}, 0, 2},
+		{"several, none active", []linodego.InstanceConfig{profile(1, false), profile(2, false)}, 0, 0},
+		{"several, all active", []linodego.InstanceConfig{profile(1, true), profile(2, true)}, 0, 0},
+		{"none", nil, 0, 0},
+		{"recorded profile deleted", []linodego.InstanceConfig{profile(1, true)}, 9, 0},
+		{"recorded with none", nil, 9, 0},
 	}
-	for name, in := range map[string][]linodego.InstanceConfig{"none": nil, "two": {one, one}} {
-		if _, err := SelectConfig(in); err == nil {
-			t.Errorf("%s: expected error", name)
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := SelectConfig(tt.cfgs, tt.recorded)
+			if tt.want == 0 {
+				if err == nil {
+					t.Errorf("got profile %d, want error", got.ID)
+				}
+				return
+			}
+			if err != nil || got.ID != tt.want {
+				t.Errorf("got %d, %v; want %d", got.ID, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSelectConfigActiveOnAnyInterface(t *testing.T) {
+	booted := config(public(), vlanIface(vlan, ""))
+	booted.ID = 2
+	booted.Interfaces[0].Active = false
+	booted.Interfaces[1].Active = true
+	got, err := SelectConfig([]linodego.InstanceConfig{profile(1, false), booted}, 0)
+	if err != nil || got.ID != 2 {
+		t.Errorf("got %d, %v", got.ID, err)
 	}
 }
 
