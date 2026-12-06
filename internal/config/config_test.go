@@ -41,11 +41,11 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	want := map[string]time.Duration{
 		"lease": 30 * time.Second, "renew": 10 * time.Second, "poll": time.Minute,
-		"drain": 2 * time.Minute, "boot": 10 * time.Minute, "linode": 5 * time.Minute, "notready": 3 * time.Minute,
+		"drain": 2 * time.Minute, "boot": 10 * time.Minute, "linode": 5 * time.Minute,
 	}
 	got := map[string]time.Duration{
 		"lease": c.LeaseDuration, "renew": c.RenewInterval, "poll": c.PollInterval,
-		"drain": c.DrainTimeout, "boot": c.BootWaitTimeout, "linode": c.LinodeWaitTimeout, "notready": c.NotReadyWaitTimeout,
+		"drain": c.DrainTimeout, "boot": c.BootWaitTimeout, "linode": c.LinodeWaitTimeout,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("durations = %v, want %v", got, want)

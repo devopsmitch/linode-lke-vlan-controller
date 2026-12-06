@@ -42,9 +42,8 @@ type Config struct {
 	ExcludeLabelKey string
 	ExcludedIPs     []netip.Addr
 
-	BootWaitTimeout     time.Duration
-	LinodeWaitTimeout   time.Duration
-	NotReadyWaitTimeout time.Duration
+	BootWaitTimeout   time.Duration
+	LinodeWaitTimeout time.Duration
 }
 
 // FromEnv loads the configuration from the process environment.
@@ -76,9 +75,8 @@ func Load(getenv func(string) string) (*Config, error) {
 		ExcludeLabelKey: l.str("EXCLUDE_LABEL_KEY", ""),
 		ExcludedIPs:     l.addrs("EXCLUDED_IPS"),
 
-		BootWaitTimeout:     l.seconds("BOOT_WAIT_TIMEOUT", 600),
-		LinodeWaitTimeout:   l.seconds("LINODE_WAIT_TIMEOUT", 300),
-		NotReadyWaitTimeout: l.seconds("NOT_READY_WAIT_TIMEOUT", 180),
+		BootWaitTimeout:   l.seconds("BOOT_WAIT_TIMEOUT", 600),
+		LinodeWaitTimeout: l.seconds("LINODE_WAIT_TIMEOUT", 300),
 	}
 
 	if raw := l.required("VLAN_CIDR"); raw != "" {
