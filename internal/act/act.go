@@ -73,7 +73,8 @@ func (a *Actor) Do(ctx context.Context, t observe.Target, act plan.Action, pass 
 		log.Warn(act.Warning)
 	}
 	if !a.Apply {
-		log.Info("observe only, not applied", "reason", act.Reason, "ipam", act.IPAM)
+		// Debug: the loop already logs each decision, once per change.
+		log.Debug("observe only, not applied", "reason", act.Reason, "ipam", act.IPAM)
 		return nil
 	}
 

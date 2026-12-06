@@ -326,3 +326,169 @@ func TestFailedActionEndsThePass(t *testing.T) {
 		t.Errorf("acted %q, want nothing after a failure in the same pass", a.calls())
 	}
 }
+
+// logged runs passes with a capturing logger and returns each pass's lines.
+type capture struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (c *capture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *capture) take() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.buf.String()
+	c.buf.Reset()
+	return s
+}
+
+func logLoop(obs Observer, a Actor, level slog.Level) (*Loop, *capture, *time.Time) {
+	c := &capture{}
+	now := t0
+	l := loop(obs, a)
+	l.Logger = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: level}))
+	l.Now = func() time.Time { return now }
+	l.RepeatEvery = time.Minute
+	return l, c, &now
+}
+
+func count(s, sub string) int { return strings.Count(s, sub) }
+
+func TestUnchangedDecisionsAreNotRepeated(t *testing.T) {
+	l, c, now := logLoop(observed(target("n1", waiting), target("n2", waiting)), &fakeActor{}, slog.LevelInfo)
+	l.Pass(ctx)
+	if got := c.take(); count(got, "msg=waiting") != 2 {
+		t.Fatalf("first pass logged:\n%s", got)
+	}
+	*now = now.Add(30 * time.Second)
+	l.Pass(ctx)
+	if got := c.take(); got != "" {
+		t.Errorf("unchanged pass logged at Info:\n%s", got)
+	}
+	*now = now.Add(31 * time.Second) // more than RepeatEvery since it was logged
+	l.Pass(ctx)
+	if got := c.take(); count(got, "msg=waiting") != 2 {
+		t.Errorf("not repeated after RepeatEvery:\n%s", got)
+	}
+}
+
+func TestChangedDecisionIsLoggedAtOnce(t *testing.T) {
+	targets := []observe.Target{target("n1", waiting)}
+	l, c, now := logLoop(func(context.Context, time.Time) (*observe.Pass, error) {
+		return &observe.Pass{Targets: targets}, nil
+	}, &fakeActor{}, slog.LevelInfo)
+	l.Pass(ctx)
+	c.take()
+
+	targets[0].Observed.Linode.Status = "shutting_down" // a new wait reason
+	*now = now.Add(time.Second)
+	l.Pass(ctx)
+	if got := c.take(); !strings.Contains(got, "shutting_down") {
+		t.Errorf("a changed reason was not logged:\n%s", got)
+	}
+}
+
+func TestActionsAndFailuresAlwaysLogged(t *testing.T) {
+	a := &fakeActor{fail: map[string]error{"n1": boom}}
+	l, c, now := logLoop(observed(target("n1")), a, slog.LevelInfo)
+	for i := range 3 {
+		*now = now.Add(time.Second)
+		l.Pass(ctx)
+		got := c.take()
+		if !strings.Contains(got, "msg=acting") || !strings.Contains(got, "action failed") {
+			t.Errorf("pass %d: a failing action must be logged every time, so retries are visible:\n%s", i, got)
+		}
+	}
+}
+
+func TestRepeatEveryZeroLogsEveryPass(t *testing.T) {
+	l, c, now := logLoop(observed(target("n1", waiting)), &fakeActor{}, slog.LevelInfo)
+	l.RepeatEvery = 0
+	l.Pass(ctx)
+	*now = now.Add(time.Second)
+	l.Pass(ctx)
+	if got := c.take(); count(got, "msg=waiting") != 2 {
+		t.Errorf("RepeatEvery 0 must log every pass:\n%s", got)
+	}
+}
+
+func TestSummary(t *testing.T) {
+	t.Run("a pass that acts is summarised at Info", func(t *testing.T) {
+		l, c, _ := logLoop(observed(target("n1", excluded), target("n2", waiting), target("n3")), &fakeActor{}, slog.LevelInfo)
+		l.Pass(ctx)
+		got := c.take()
+		if !strings.Contains(got, "msg=pass nodes=3 done=0 waiting=1") || !strings.Contains(got, `acted="n3 claim"`) {
+			t.Errorf("summary missing or wrong:\n%s", got)
+		}
+	})
+	// Observe-only mode repeats the same action every pass, because it is never
+	// applied. The summary must not repeat with it.
+	t.Run("the same acting pass is not summarised again until RepeatEvery", func(t *testing.T) {
+		l, c, now := logLoop(observed(target("n1")), &fakeActor{}, slog.LevelInfo)
+		l.Pass(ctx)
+		c.take()
+		*now = now.Add(30 * time.Second)
+		l.Pass(ctx)
+		if got := c.take(); strings.Contains(got, "msg=pass") {
+			t.Errorf("repeated summary at Info:\n%s", got)
+		}
+		*now = now.Add(31 * time.Second)
+		l.Pass(ctx)
+		if got := c.take(); !strings.Contains(got, "msg=pass") {
+			t.Errorf("summary not repeated after RepeatEvery:\n%s", got)
+		}
+	})
+	t.Run("a different acting pass is summarised at once", func(t *testing.T) {
+		targets := []observe.Target{target("n1"), target("n2", waiting)}
+		l, c, now := logLoop(func(context.Context, time.Time) (*observe.Pass, error) {
+			return &observe.Pass{Targets: targets}, nil
+		}, &fakeActor{}, slog.LevelInfo)
+		l.Pass(ctx)
+		c.take()
+		// Same counts, but a different node acts.
+		targets = []observe.Target{target("n1", waiting), target("n2")}
+		*now = now.Add(time.Second)
+		l.Pass(ctx)
+		if got := c.take(); !strings.Contains(got, `acted="n2 claim"`) {
+			t.Errorf("changed summary not logged:\n%s", got)
+		}
+	})
+	t.Run("a settled pass is only at Debug", func(t *testing.T) {
+		l, c, now := logLoop(observed(target("n1", waiting)), &fakeActor{}, slog.LevelInfo)
+		l.Pass(ctx)
+		c.take()
+		*now = now.Add(time.Second)
+		l.Pass(ctx)
+		if got := c.take(); strings.Contains(got, "msg=pass") {
+			t.Errorf("settled pass summarised at Info:\n%s", got)
+		}
+		l.Logger = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		l.Pass(ctx)
+		if got := c.take(); !strings.Contains(got, "msg=pass") || !strings.Contains(got, `acted=""`) {
+			t.Errorf("settled pass not summarised at Debug:\n%s", got)
+		}
+	})
+}
+
+func TestDoneAndSkipAreLoggedOnce(t *testing.T) {
+	done := target("n1", func(t *observe.Target) {
+		t.Observed.Linode.VLANIPAM = netip.MustParsePrefix("172.16.1.5/24")
+		t.Observed.Node.Status, t.Observed.Node.VLANIP = plan.StatusCompleted, "172.16.1.5_24"
+	})
+	l, c, now := logLoop(observed(done, target("n2", excluded)), &fakeActor{}, slog.LevelInfo)
+	l.Pass(ctx)
+	got := c.take()
+	if !strings.Contains(got, "msg=done") || !strings.Contains(got, "msg=skipped") {
+		t.Errorf("first pass:\n%s", got)
+	}
+	*now = now.Add(time.Second)
+	l.Pass(ctx)
+	if got := c.take(); got != "" {
+		t.Errorf("unchanged done/skip repeated:\n%s", got)
+	}
+}

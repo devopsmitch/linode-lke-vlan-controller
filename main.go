@@ -99,8 +99,10 @@ func run(ctx context.Context, log *slog.Logger) int {
 		Act:      &act.Actor{Kube: kube, Linode: lin, Apply: cfg.ApplyChanges, Logger: log},
 		Policy:   plan.Policy{CIDR: cfg.VLANCIDR, DrainEnabled: cfg.DrainEnabled, DrainTimeout: cfg.DrainTimeout},
 		Interval: cfg.PollInterval,
-		Logger:   log,
-		Health:   health,
+		// A stuck node still shows in the log, without a line every pass.
+		RepeatEvery: 10 * cfg.PollInterval,
+		Logger:      log,
+		Health:      health,
 	}
 
 	lcfg := leader.Config{

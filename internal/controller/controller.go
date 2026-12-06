@@ -4,6 +4,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
@@ -32,6 +33,18 @@ type Loop struct {
 
 	// Health records when a pass last completed, for /healthz.
 	Health *Health
+
+	// RepeatEvery is how often an unchanged decision is logged again. A
+	// changed one is logged at once. Zero logs every decision every pass.
+	RepeatEvery time.Duration
+
+	seen        map[string]seenDecision // by node name, owned by the loop goroutine
+	lastSummary seenDecision
+}
+
+type seenDecision struct {
+	key    string
+	logged time.Time
 }
 
 // Run reconciles every Interval until ctx is cancelled or a hand-off happens.
@@ -70,6 +83,8 @@ func (l *Loop) Pass(ctx context.Context) error {
 			l.Health.passed(l.now())
 		}
 	}()
+	var acted string
+	defer func() { l.summary(pass, acted, now) }()
 	for _, t := range pass.Targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -77,13 +92,19 @@ func (l *Loop) Pass(ctx context.Context) error {
 		a := plan.Decide(t.Observed, l.Policy)
 		log := l.logger().With("node", t.Observed.Node.Name, "action", string(a.Kind))
 		passive := a.Kind == plan.Done || a.Kind == plan.Skip || a.Kind == plan.Wait
-		switch {
-		case t.Err != nil:
-			log.Warn("linode not found for node", "err", t.Err)
-		case a.Kind == plan.Wait:
-			log.Info("waiting", "reason", a.Reason, "blocked", a.Blocked)
-		case !passive:
-			log.Info("acting", "reason", a.Reason, "ipam", a.IPAM)
+		if l.changed(t, a, now) {
+			switch {
+			case t.Err != nil:
+				log.Warn("linode not found for node", "err", t.Err)
+			case a.Kind == plan.Wait:
+				log.Info("waiting", "reason", a.Reason, "blocked", a.Blocked)
+			case a.Kind == plan.Done:
+				log.Info("done")
+			case a.Kind == plan.Skip:
+				log.Info("skipped", "reason", a.Reason)
+			default:
+				log.Info("acting", "reason", a.Reason, "ipam", a.IPAM)
+			}
 		}
 		err := l.Act.Do(ctx, t, a, pass.Targets)
 		if errors.Is(err, act.ErrHandOff) {
@@ -91,12 +112,55 @@ func (l *Loop) Pass(ctx context.Context) error {
 		}
 		if err != nil {
 			log.Error("action failed", "err", err)
+			l.forget(t) // log the next attempt too
 		}
 		if !passive {
+			acted = t.Observed.Node.Name + " " + string(a.Kind)
 			return err
 		}
 	}
 	return nil
+}
+
+// changed reports whether a node's decision should be logged: it differs from
+// the last one logged for that node, or RepeatEvery has passed since.
+func (l *Loop) changed(t observe.Target, a plan.Action, now time.Time) bool {
+	if l.seen == nil {
+		l.seen = map[string]seenDecision{}
+	}
+	name := t.Observed.Node.Name
+	key := fmt.Sprintf("%s|%s|%s|%s|%v", a.Kind, a.Reason, a.Blocked, a.IPAM, t.Err)
+	last, ok := l.seen[name]
+	if ok && last.key == key && now.Sub(last.logged) < l.RepeatEvery {
+		return false
+	}
+	l.seen[name] = seenDecision{key: key, logged: now}
+	return true
+}
+
+func (l *Loop) forget(t observe.Target) { delete(l.seen, t.Observed.Node.Name) }
+
+// summary logs one line per pass. It is at Info when the pass acted and the
+// summary differs from the last one logged (or RepeatEvery has passed), else
+// at Debug, so a settled or observe-only cluster stays quiet.
+func (l *Loop) summary(pass *observe.Pass, acted string, now time.Time) {
+	var waiting, done int
+	for _, t := range pass.Targets {
+		switch plan.Decide(t.Observed, l.Policy).Kind {
+		case plan.Wait:
+			waiting++
+		case plan.Done:
+			done++
+		}
+	}
+	level := slog.LevelDebug
+	key := fmt.Sprintf("%d|%d|%d|%s", len(pass.Targets), done, waiting, acted)
+	last := l.lastSummary
+	if acted != "" && (last.key != key || now.Sub(last.logged) >= l.RepeatEvery) {
+		level = slog.LevelInfo
+		l.lastSummary = seenDecision{key: key, logged: now}
+	}
+	l.logger().Log(context.Background(), level, "pass", "nodes", len(pass.Targets), "done", done, "waiting", waiting, "acted", acted)
 }
 
 func (l *Loop) now() time.Time {
